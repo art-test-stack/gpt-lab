@@ -80,15 +80,22 @@ class LlamaScorer(torch.nn.Module):
             raise ValueError("The Hub model must use Llama full attention with at least 2,048 positions")
         self.window_sizes = ((-1, -1),) * self.config.num_hidden_layers
 
-    def forward(self, input_ids, labels, reduction, *, position_ids=None, complete_attn_masks=None):
+    def forward_logits(self, input_ids, *, position_ids=None, complete_attn_masks=None):
         mask = None if complete_attn_masks is None else complete_attn_masks[0]
-        logits = self.model(
+        return self.model(
             input_ids=input_ids, position_ids=position_ids, attention_mask=mask, use_cache=False,
         ).logits
-        loss = torch.nn.functional.cross_entropy(
-            logits.float().flatten(0, 1), labels.flatten(), ignore_index=-1, reduction=reduction,
+
+    @staticmethod
+    def loss_from_logits(logits, labels, reduction):
+        return torch.nn.functional.cross_entropy(
+            logits.float().reshape(-1, logits.size(-1)), labels.reshape(-1), ignore_index=-1, reduction=reduction,
         )
-        return SimpleNamespace(logits=logits, loss=loss)
+
+    def forward(self, input_ids, labels, reduction, *, position_ids=None, complete_attn_masks=None):
+        logits = self.forward_logits(input_ids, position_ids=position_ids, complete_attn_masks=complete_attn_masks)
+        return SimpleNamespace(logits=logits, loss=self.loss_from_logits(logits, labels, reduction))
+
 
 
 class HubTokenizer:

@@ -99,9 +99,14 @@ def score_task(model, tokenizer, data, device, meta, *, batch_size, prefetch, de
 
 
 def evaluate(model, tokenizer, device, *, batch_size=4, configuration="both", records=None, fa4=None,
-             width_buckets=(), backend=nullcontext):
+             width_buckets=(), backend=nullcontext, prefix_only=False):
     from gpt_lab.evaluate import core
 
+    if prefix_only:
+        from prefix_only import score_task as score_prefix_task
+
+        return core.evaluate_core(model, tokenizer, device, max_per_task=16,
+                                  score_task=partial(score_prefix_task, batch_size=batch_size, records=records))
     prefetch, defer = CONFIGS[configuration]
     return core.evaluate_core(
         model, tokenizer, device, max_per_task=16,
@@ -364,12 +369,16 @@ def main():
     parser.add_argument("--configuration", choices=CONFIGS, default="both")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--prefix-only", action="store_true",
+                        help="Use one causal prompt row for eligible one-token choices in CORE mode.")
     parser.add_argument("--metal-trace", action="store_true", help="Emit MPS signposts for a separate trace run.")
     parser.add_argument("--signpost-library", type=Path, help="Optional CPU signposts for a Metal System Trace.")
     parser.add_argument("--stock-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--isolated-trials", action="store_true", help="Warm and time each arm in a fresh process.")
     parser.add_argument("--isolated-arm", choices=("stock", "candidate"), help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.prefix_only and (args.mode != "core" or args.stock_worker or args.isolated_arm):
+        parser.error("--prefix-only requires the regular CORE mode")
     if min(args.repeats, args.batch_size) < 1:
         parser.error("--repeats and --batch-size must be positive")
     if args.metal_trace and (args.device != "mps" or args.mode != "overlap"):
@@ -385,12 +394,18 @@ def main():
     device = torch.device(args.device)
     if device.type == "cuda":
         check_model_arguments(parser, args)
-        if not args.stock_worker:
-            parser.error("Use benchmark_a100.py --validate-backends for CUDA")
+        if not args.stock_worker and not args.prefix_only:
+            parser.error("Use --prefix-only for opt-in CORE or benchmark_a100.py for backend comparisons")
         with redirect_stdout(sys.stderr):
             model, tokenizer = load_scoring_model(args, device)
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-            stock_worker(model, tokenizer, device, args.output)
+            if args.stock_worker:
+                stock_worker(model, tokenizer, device, args.output)
+            else:
+                elapsed, scores = timed(partial(evaluate, model, tokenizer, device, batch_size=args.batch_size,
+                                                prefix_only=True), device)
+                (args.output / "core.json").write_text(json.dumps({"seconds": elapsed, "scores": scores},
+                                                                 indent=2) + "\n")
         return
     if args.checkpoint is None:
         parser.error("--checkpoint is required for CPU or MPS")
@@ -421,7 +436,7 @@ def main():
         report = components(model, tokenizer, device)
     else:
         elapsed, scores = timed(partial(evaluate, model, tokenizer, device, configuration=args.configuration,
-                                        batch_size=args.batch_size), device)
+                                        batch_size=args.batch_size, prefix_only=args.prefix_only), device)
         report = {"seconds": elapsed, "scores": scores}
     report.update(device=str(device), torch=torch.__version__, max_context=model.max_seq_len,
                   checkpoint_sha256=hashlib.sha256(args.checkpoint.read_bytes()).hexdigest())
