@@ -283,6 +283,17 @@ def aggregate_pair(per_rank, scopes, unique_count):
     return comparisons
 
 
+def require_packed_probe(has_probe, context):
+    ready = [None] * context.world_size
+    dist.all_gather_object(ready, has_probe)
+    missing = [rank for rank, available in enumerate(ready) if not available]
+    if missing:
+        raise RuntimeError(
+            f"No eligible packed question for the kernel probe on ranks {missing}. "
+            "Increase --max-per-task or launch fewer ranks."
+        )
+
+
 @torch.inference_mode()
 def run_paired(args, context):
     device = context.device
@@ -305,8 +316,7 @@ def run_paired(args, context):
             prepared = prepare_example(index, tokenizer, data, meta, model.max_seq_len)
             examples.append(Example(task["label"], index, meta["task_type"], data[index]["gold"],
                                     prepared, pack_choices(*prepared)))
-    if not any(example.packed is not None for example in examples):
-        raise RuntimeError("Each rank needs an eligible question batch for the native probe")
+    require_packed_probe(any(example.packed is not None for example in examples), context)
 
     fixture_model = small_model(device, head_dim=64)
     fa4 = NativeFA4(model.window_sizes + fixture_model.window_sizes, device)
@@ -350,7 +360,7 @@ def run_paired(args, context):
             "checkpoint": vars(args), "model_config": model.config.model_dump(mode="json"),
             "torch": torch.__version__, "cuda": torch.version.cuda, "dtype": "bfloat16",
             "fa4_repo": FA4_REPO, "fa4_revision": FA4_REVISION, "fa4_source": fa4.origin,
-            "nll_atol": BF16_NLL_ATOL, "nll_rtol": 0,
+            "world_size": context.world_size, "nll_atol": BF16_NLL_ATOL, "nll_rtol": 0,
             "batch_sizes": sizes, "fastest_sizes": fastest_sizes(sizes), "per_rank": per_rank,
             **(sizes[args.batch_sizes[0]] if len(args.batch_sizes) == 1 else {}),
         }, indent=2))
@@ -377,8 +387,7 @@ def run(args, context):
         (label, idx, data, meta) for label, idx, data, meta in cases
         if pack_choices(*prepare_example(idx, tokenizer, data, meta, model.max_seq_len)) is not None
     ), None)
-    if packed_probe is None:
-        raise RuntimeError("Each rank needs at least one eligible packed question for its kernel probe")
+    require_packed_probe(packed_probe is not None, context)
 
     fixture_model = small_model(device, head_dim=64)
     fa4 = NativeFA4(model.window_sizes + fixture_model.window_sizes, device)
@@ -421,6 +430,7 @@ def run(args, context):
             "layer_windows": model.window_sizes,
             "fa3_source": fa3_kernel.__file__, "fa4_source": fa4.origin,
             "fa4_repo": FA4_REPO, "fa4_revision": FA4_REVISION, "unique_questions": unique_count,
+            "world_size": context.world_size,
             "nll_atol": BF16_NLL_ATOL, "nll_rtol": 0, "questions_per_second": throughput,
             "speedup_over_A": {mode: value / throughput["A"] for mode, value in throughput.items()},
             "per_rank": per_rank,
@@ -430,7 +440,7 @@ def run(args, context):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Benchmark CORE multiple-choice scoring on two H100s.")
+    parser = argparse.ArgumentParser(description="Benchmark CORE multiple-choice scoring across H100 GPUs.")
     parser.add_argument("--model-dir", required=True, help="GPT-Lab checkpoint cache root")
     parser.add_argument("--model-name", required=True)
     parser.add_argument("--run-name", required=True)
@@ -446,8 +456,10 @@ def main():
         parser.error("batch sizes must be distinct positive integers")
     if args.max_per_task < 11 or args.step < 0:
         parser.error("use at least 11 examples per task and an explicit nonnegative checkpoint step")
-    if int(os.environ.get("WORLD_SIZE", "1")) != 2 or not torch.cuda.is_available():
-        parser.error("launch on two H100 GPUs with torchrun --standalone --nproc-per-node=2")
+    if int(os.environ.get("WORLD_SIZE", "1")) < 2 or not torch.cuda.is_available():
+        parser.error("use at least two H100 ranks, e.g. torchrun --standalone --nproc-per-node=8")
+    if int(os.environ.get("LOCAL_WORLD_SIZE", "1")) > torch.cuda.device_count():
+        parser.error("local process count exceeds visible GPUs; check --nproc-per-node and CUDA_VISIBLE_DEVICES")
 
     context = init_dist_groups("cuda")
     try:
