@@ -456,8 +456,8 @@ def main():
         parser.error("batch sizes must be distinct positive integers")
     if args.max_per_task < 11 or args.step < 0:
         parser.error("use at least 11 examples per task and an explicit nonnegative checkpoint step")
-    if int(os.environ.get("WORLD_SIZE", "1")) < 2 or not torch.cuda.is_available():
-        parser.error("use at least two H100 ranks, e.g. torchrun --standalone --nproc-per-node=8")
+    if not torch.cuda.is_available():
+        parser.error("the H100 benchmark requires CUDA")
     if int(os.environ.get("LOCAL_WORLD_SIZE", "1")) > torch.cuda.device_count():
         parser.error("local process count exceeds visible GPUs; check --nproc-per-node and CUDA_VISIBLE_DEVICES")
 
@@ -465,6 +465,9 @@ def main():
     try:
         if "H100" not in torch.cuda.get_device_name(context.device) or context.compute_dtype != torch.bfloat16:
             raise RuntimeError("Each rank requires an H100 and BF16 compute")
+        if not dist.is_initialized():
+            # The single-GPU run uses the same collectives and reports as the multi-GPU run.
+            dist.init_process_group("nccl", store=dist.HashStore(), rank=0, world_size=1, device_id=context.device)
         if args.compare_four_question:
             run_paired(args, context)
         else:

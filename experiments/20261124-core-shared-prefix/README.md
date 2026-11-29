@@ -277,8 +277,7 @@ The opt-in comparison uses the same eligible and full-sample plans as the MPS ha
 GPTLAB_DTYPE=bfloat16 uv run --locked --extra gpu \
   --with 'nvidia-cutlass-dsl==4.4.2' --with 'apache-tvm-ffi>=0.1.5,<0.2' \
   --with einops --with torch-c-dlpack-ext \
-  torchrun --standalone --nproc-per-node=8 \
-  experiments/20261124-core-shared-prefix/benchmark.py --compare-four-question \
+  python experiments/20261124-core-shared-prefix/benchmark.py --compare-four-question \
   --batch-sizes 4 8 16 32 \
   --model-dir "${GPTLAB_BENCH_MODEL_DIR:?set the checkpoint cache root}" \
   --model-name "${GPTLAB_BENCH_MODEL:?set the model name}" \
@@ -286,7 +285,7 @@ GPTLAB_DTYPE=bfloat16 uv run --locked --extra gpu \
   --step "${GPTLAB_BENCH_STEP:?set the checkpoint step}" --max-per-task 64
 ```
 
-Batch sizes count questions per GPU forward. Use `--batch-sizes 4` for the four-question comparison alone. If any rank runs out of CUDA memory, that scorer and size are recorded as an allocation failure. The runner keeps measuring the other scorer and requested sizes.
+This command uses one H100 for the full sample. For eight H100s, replace `python` with `torchrun --standalone --nproc-per-node=8`. Both launches use the same per-task cap and report the world size. Batch sizes count questions per GPU forward. Use `--batch-sizes 4` for the four-question comparison alone. If any rank runs out of CUDA memory, that scorer and size are recorded as an allocation failure. The runner keeps measuring the other scorer and requested sizes.
 
 ## Single-A100 PyTorch SDPA sweep
 
