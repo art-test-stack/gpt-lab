@@ -1,7 +1,7 @@
 import pytest
 import torch
 from gpt_lab.model.wrapper import Engine
-from gpt_lab.model.utils import KVCache, SelfAttentionMask
+from gpt_lab.model.utils import KVCache
 from gpt_lab.model.gpt import DenseTransformer
 
 from gpt_lab.utils.schemas import (
@@ -56,12 +56,16 @@ def test_model_attention_mask_preserves_causality_window_and_padding(mask_format
         block.attention.o_proj.weight.normal_(std=0.15)
 
     tokens = torch.arange(1, 15).reshape(2, 7)
-    padding_mask = SelfAttentionMask(pad_idx=0, max_context=7)
+    causal = torch.ones((7, 7), dtype=torch.bool).tril()
 
     def mask(ids):
+        keep = ids != 0
         if mask_format == "padding":
-            return ids != 0
-        return padding_mask.get(ids, to_bool=mask_format == "causal_bool")
+            return keep
+        allowed = causal & keep[:, None, None, :]
+        if mask_format == "causal_bool":
+            return allowed
+        return torch.zeros_like(allowed, dtype=torch.float32).masked_fill(~allowed, -torch.inf)
 
     short_outputs = []
     hook = model.blocks[0].register_forward_hook(
