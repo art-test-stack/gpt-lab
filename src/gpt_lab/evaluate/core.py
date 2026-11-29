@@ -149,25 +149,20 @@ def batch_sequences_lm(tokenizer, prompts):
     return [tokens_with], [start_idx], [end_idx]
 
 
+def _forward_rows(model, input_ids):
+    # Labels request full-sequence logits on GPT-Lab, including for right-padded prompts.
+    target_ids = torch.roll(input_ids, shifts=-1, dims=1)
+    return model(input_ids, target_ids, reduction='none')
+
+
 @torch.no_grad()
 def forward_model(model, input_ids):
     """
     Take BxT tensor of token ids, return BxT tensor of losses and argmax predictions.
     The last column of losses is set to nan because we don't have autoregressive targets there.
     """
-    batch_size, seq_len = input_ids.size()
-    # Roll the tensor to the left by one position to get the (autoregressive) target ids
-    target_ids = torch.roll(input_ids, shifts=-1, dims=1)
-    # outputs = model(input_ids, target_ids, reduction='none').logits # (B, Seq, V)
-    # 
-    # # Calculate cross entropy at all positions
-    # losses = torch.nn.functional.cross_entropy(
-    #     outputs.view(batch_size * seq_len, -1),
-    #     target_ids.view(batch_size * seq_len),
-    #     reduction='none'
-    # ).view(batch_size, seq_len)
-    outputs = model(input_ids, target_ids, reduction='none') # (B, Seq) NATs
-    losses = outputs.loss.view(batch_size, seq_len) # (B, Seq, V)
+    outputs = _forward_rows(model, input_ids)
+    losses = outputs.loss.view_as(input_ids)
 
     # Set the last column to be nan because there is no autoregressive loss there
     losses[:, -1] = float('nan')
@@ -176,9 +171,8 @@ def forward_model(model, input_ids):
     return losses, predictions
 
 
-@torch.no_grad()
-def evaluate_example(idx, model, tokenizer, data, device, task_meta):
-    """Evaluate a single example, return True if correct, False otherwise"""
+def prepare_example(idx, tokenizer, data, task_meta, max_seq_len=None):
+    """Render, tokenize and crop each option, preserving stock's scored token span."""
     item = data[idx]
     task_type = task_meta['task_type']
     num_fewshot = task_meta['num_fewshot']
@@ -207,13 +201,12 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
 
     # Some models can't forward sequences beyond a certain length (e.g. GPT-2)
     # In these cases, we have to truncate sequences to max length and adjust the indices
-    if hasattr(model, 'max_seq_len') and model.max_seq_len is not None:
-        max_tokens = model.max_seq_len
+    if max_seq_len is not None:
         new_tokens, new_start_idxs, new_end_idxs = [], [], []
         for t, s, e in zip(tokens, start_idxs, end_idxs):
-            if len(t) > max_tokens:
-                num_to_crop = len(t) - max_tokens
-                new_tokens.append(t[-max_tokens:]) # take the last max_tokens tokens
+            if len(t) > max_seq_len:
+                num_to_crop = len(t) - max_seq_len
+                new_tokens.append(t[-max_seq_len:]) # take the last max_seq_len tokens
                 new_start_idxs.append(s - num_to_crop) # shift the indices down
                 new_end_idxs.append(e - num_to_crop)
                 assert s - num_to_crop >= 0, "this should never happen right?"
@@ -224,36 +217,100 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
                 new_end_idxs.append(e)
         tokens, start_idxs, end_idxs = new_tokens, new_start_idxs, new_end_idxs
 
-    # Stack up all the sequences into a batch
-    pad_token_id = tokenizer.get_bos_token_id() # use BOS as pad token is ok
-    input_ids = stack_sequences(tokens, pad_token_id)
-    input_ids = input_ids.to(device)
+    return tokens, start_idxs, end_idxs
 
-    # Forward the model, get the autoregressive loss and argmax prediction at each token
-    losses, predictions = forward_model(model, input_ids)
 
-    # See if the losses/predictions come out correctly
-    if task_type == 'language_modeling':
-        # language modeling task is currently always batch size 1
-        si = start_idxs[0]
-        ei = end_idxs[0]
-        # predictions[i] predict input_ids[i+1] autoregressively
-        predicted_tokens = predictions[0, si-1:ei-1]
-        actual_tokens = input_ids[0, si:ei]
-        is_correct = torch.all(predicted_tokens == actual_tokens).item()
-    elif task_type in ['multiple_choice', 'schema']:
-        # For MC/schema: find the option with lowest average loss
-        mean_losses = [losses[i, si-1:ei-1].mean().item()
-                        for i, (si, ei) in enumerate(zip(start_idxs, end_idxs))]
-        pred_idx = mean_losses.index(min(mean_losses))
-        is_correct = pred_idx == item['gold']
+@torch.no_grad()
+def stock_choice_nll(model, prepared, pad, device):
+    """Run the stock forward and average the scored next-token losses per option."""
+    tokens, starts, ends = prepared
+    ids = stack_sequences(tokens, pad).to(device)
+    losses, _ = forward_model(model, ids)
+    return [losses[i, start - 1:end - 1].mean().item()
+            for i, (start, end) in enumerate(zip(starts, ends))]
+
+
+def _first_minimum(losses):
+    return losses.index(min(losses))
+
+
+def single_token_choices(prepared):
+    """Return a shared prompt and its target IDs if every cropped span is one token."""
+    rows, starts, ends = prepared
+    if not rows or len(starts) != len(rows) or len(ends) != len(rows):
+        return None
+    start = starts[0]
+    if start <= 0:
+        return None
+    prompt = rows[0][:start]
+    for row, option_start, end in zip(rows, starts, ends):
+        if option_start != start or end != start + 1 or end > len(row) or row[:start] != prompt:
+            return None
+    return prompt, [row[start] for row in rows]
+
+
+def _prefix_choice_nll(model, choices, pad, device, loss_fn, padded_width):
+    prompts, targets = zip(*choices)
+    ids = stack_sequences(prompts, pad)
+    if padded_width is not None:
+        if padded_width < ids.size(1):
+            raise ValueError("padded_width must fit every prompt")
+        ids = torch.nn.functional.pad(ids, (0, padded_width - ids.size(1)), value=pad)
+    ids = ids.to(device)
+    if hasattr(model, "forward_logits"):
+        logits = model.forward_logits(ids)
     else:
-        raise ValueError(f"Unsupported task type: {task_type}")
+        logits = _forward_rows(model, ids).logits
+    last = torch.tensor([len(prompt) - 1 for prompt in prompts], device=device)
+    last_logits = logits[torch.arange(len(prompts), device=device), last]
+    counts = [len(labels) for labels in targets]
+    labels = torch.tensor([token for options in targets for token in options], device=device)
+    option_logits = last_logits.repeat_interleave(
+        torch.tensor(counts, device=device), dim=0, output_size=labels.numel(),
+    )
+    losses = loss_fn(option_logits.float(), labels, reduction="none")
+    # Stock averages even a one-token span, which also fixes the sign of a zero loss.
+    return losses.reshape(-1, 1).mean(dim=1).cpu().split(counts)
 
-    return is_correct
+
+@torch.no_grad()
+def score_prefix_batch(model, prepared, pad, device, *, padded_width=None):
+    """Score prepared multiple-choice questions, returning (NLLs, winner, used_prefix) in order."""
+    scores = [None] * len(prepared)
+    indices, choices = [], []
+    loss_fn = getattr(model, "loss_from_logits", None) or getattr(model, "loss_fn", None)
+    for i, question in enumerate(prepared):
+        choice = single_token_choices(question) if loss_fn is not None else None
+        if choice is None:
+            nll = stock_choice_nll(model, question, pad, device)
+            scores[i] = nll, _first_minimum(nll), False
+        else:
+            indices.append(i)
+            choices.append(choice)
+    if choices:
+        grouped_nll = _prefix_choice_nll(model, choices, pad, device, loss_fn, padded_width)
+        for i, values in zip(indices, grouped_nll):
+            nll = values.tolist()
+            scores[i] = nll, _first_minimum(nll), True
+    return scores
 
 
-def evaluate_task(model, tokenizer, data, device, task_meta):
+@torch.no_grad()
+def evaluate_example(idx, model, tokenizer, data, device, task_meta):
+    """Evaluate a single example with stock scoring."""
+    prepared = prepare_example(idx, tokenizer, data, task_meta, getattr(model, 'max_seq_len', None))
+    pad = tokenizer.get_bos_token_id()
+    if task_meta['task_type'] != 'language_modeling':
+        return _first_minimum(stock_choice_nll(model, prepared, pad, device)) == data[idx]['gold']
+
+    tokens, starts, ends = prepared
+    input_ids = stack_sequences(tokens, pad).to(device)
+    _, predictions = forward_model(model, input_ids)
+    start, end = starts[0], ends[0]
+    return torch.all(predictions[0, start - 1:end - 1] == input_ids[0, start:end]).item()
+
+
+def evaluate_task(model, tokenizer, data, device, task_meta, *, prefix_only=False, prefix_batch_size=8):
     """
     This function is responsible for evaluating one task across many examples.
     It also handles dispatch to all processes if the script is run with torchrun.
@@ -261,10 +318,21 @@ def evaluate_task(model, tokenizer, data, device, task_meta):
     rank = dist.get_rank() if dist.is_initialized() else 0
     world_size = dist.get_world_size() if dist.is_initialized() else 1
     correct = torch.zeros(len(data), dtype=torch.float32, device=device)
-    # stride the examples to each rank
-    for idx in range(rank, len(data), world_size):
-        is_correct = evaluate_example(idx, model, tokenizer, data, device, task_meta)
-        correct[idx] = float(is_correct)
+    indices = range(rank, len(data), world_size)
+    if prefix_only and task_meta['task_type'] == 'multiple_choice':
+        if prefix_batch_size < 1:
+            raise ValueError("prefix_batch_size must be positive")
+        max_seq_len = getattr(model, 'max_seq_len', None)
+        pad = tokenizer.get_bos_token_id()
+        for offset in range(0, len(indices), prefix_batch_size):
+            batch = indices[offset:offset + prefix_batch_size]
+            prepared = [prepare_example(i, tokenizer, data, task_meta, max_seq_len) for i in batch]
+            scores = score_prefix_batch(model, prepared, pad, device)
+            for i, (_, winner, _) in zip(batch, scores):
+                correct[i] = float(winner == data[i]['gold'])
+    else:
+        for idx in indices:
+            correct[idx] = float(evaluate_example(idx, model, tokenizer, data, device, task_meta))
     # sync results across all the processes if running distributed
     if world_size > 1:
         dist.barrier()
@@ -307,9 +375,10 @@ def place_eval_bundle(file_path):
         shutil.move(extracted_bundle_dir, eval_bundle_dir)
     print0(f"Placed eval_bundle directory at {eval_bundle_dir}")
 
-def evaluate_core(model, tokenizer, device, max_per_task=-1):
+def evaluate_core(model, tokenizer, device, max_per_task=-1, *, prefix_only=False, prefix_batch_size=8):
     """
     Evaluate a base model on the CORE benchmark.
+    Set prefix_only to batch shared prompts for single-token multiple-choice answers.
     Returns dict with results, centered_results, and core_metric.
     """
     base_dir = DATA_DIR / "core"
@@ -368,7 +437,10 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         if max_per_task > 0:
             data = data[:max_per_task]
 
-        accuracy = evaluate_task(model, tokenizer, data, device, task_meta)
+        accuracy = evaluate_task(
+            model, tokenizer, data, device, task_meta,
+            prefix_only=prefix_only, prefix_batch_size=prefix_batch_size,
+        )
         random_baseline = random_baselines[label]
         centered_result = (accuracy - 0.01 * random_baseline) / (1.0 - 0.01 * random_baseline)
         centered_results[label] = centered_result
