@@ -42,6 +42,15 @@ Performance claims must come from measurements. State the relevant model, sequen
 
 Use small models and data samples for correctness checks. Keep long training runs and hardware benchmarks separate from routine tests.
 
+## Closing a feature or fix experiment
+
+Before merging a feature or fix developed in `experiments/YYYYMMDD-experiment-name/`:
+
+1. Integrate only the code the feature or fix needs into `src/gpt_lab/`. Reuse the existing entry point and keep the diff focused. The package and its regression tests must work after the experiment files are removed.
+2. Re-run the relevant benchmark through the integrated package entry point. Compare the baseline and integrated result on the same workload, configuration and hardware. Record both values with units, including regressions or unchanged results.
+3. Commit the final benchmark scripts and configuration before cleanup. In the very next commit, remove everything in that experiment directory except `README.md`. Use the deletion commit’s parent SHA for direct GitHub file links (`blob/<full-commit-SHA>/<path>`) to the exact benchmark files used.
+4. Keep the README brief: state the problem, the shipped change, the benchmark conditions and the before/after measurements. Link the archived files there and verify the links resolve. Keep the linked commit reachable after merge, for example by merging the PR with its commit history intact.
+
 ## Documentation and Pull Requests
 
 Update the relevant documentation, configuration examples, or CLI help when supported behavior changes. Keep commits focused and use descriptive subjects.
