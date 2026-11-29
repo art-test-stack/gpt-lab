@@ -42,7 +42,7 @@ def collate_prefix(choices, pad, device, *, padded_width=None):
 def stock_nll(model, prepared, pad, device):
     tokens, starts, ends = prepared
     ids = core.stack_sequences(tokens, pad).to(device)
-    losses = core.forward_rows(model, ids).loss.view_as(ids)
+    losses, _ = core.forward_model(model, ids)
     return core.choice_nll(losses, starts, ends)
 
 

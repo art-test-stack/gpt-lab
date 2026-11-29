@@ -43,6 +43,8 @@ def record_core(model, tokenizer, device, *, evaluate=None, capture_logits=True,
 
     def remember_losses(model, rows):
         losses, predictions = stock_forward(model, rows)
+        if "index" not in current:
+            return losses, predictions
         _, starts, ends = current["prepared"]
         if capture_logits:
             current["logits"] = [logits[0][i, start - 1:end - 1].cpu()
