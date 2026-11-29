@@ -31,6 +31,8 @@ PREFIX = "69f2d1d9a8e759a2f7faf4975fde15eaca5ef434"
 MODEL = "f8027fd0eaeea54caa13c31d31b9fdc459c38b49"
 EIGHT = (1, 13, 5, 6, 7, 8, 3, 4)
 EXP61 = "experiments/20261124-core-shared-prefix"
+TASKS, EXAMPLES_PER_TASK = 22, 16
+BIT_CHECKS = ("scored_logits", "token_nlls", "answer_nlls", "winner_flip")
 
 
 def write(path, data):
@@ -81,8 +83,8 @@ def bitwise(a, b):
 
 def differences(reference, candidate):
     return {
-        "scored_logits": sum(int(bitwise(a, b).sum()) for a, b in zip(reference[0], candidate[0])),
-        "token_nlls": sum(int(bitwise(a, b).sum()) for a, b in zip(reference[1], candidate[1])),
+        "scored_logits": sum(int(bitwise(a, b).sum()) for a, b in zip(reference[0], candidate[0], strict=True)),
+        "token_nlls": sum(int(bitwise(a, b).sum()) for a, b in zip(reference[1], candidate[1], strict=True)),
         "answer_nlls": int(bitwise(reference[2], candidate[2]).sum()),
         "winner_flip": reference[3].item() != candidate[3].item(),
         "stock_means": reference[2].tolist(), "candidate_means": candidate[2].tolist(),
@@ -90,17 +92,37 @@ def differences(reference, candidate):
     }
 
 
+def core_scores(result):
+    return {"core": result["core/core"], "accuracy": result["core/accuracy"],
+            "tasks": {name: {k: v for k, v in task.items() if k != "elapsed_time"}
+                      for name, task in result["all_core_results"].items()}}
+
+
+def correctness(stock, candidate, audit):
+    stock, candidate = core_scores(stock), core_scores(candidate)
+    counts = [{task: row["num_examples"] for task, row in scores["tasks"].items()}
+              for scores in (stock, candidate)]
+    slice_ok = all(len(tasks) == TASKS and all(n == EXAMPLES_PER_TASK for n in tasks.values())
+                   for tasks in counts)
+    diffs = {key: audit["counts"].get(key, 0) for key in BIT_CHECKS}
+    examples_checked = audit["counts"].get("examples_checked", 0)
+    return {"passed": slice_ok and stock == candidate and not any(diffs.values())
+            and not audit["stock_repeat_changes"] and examples_checked == TASKS * EXAMPLES_PER_TASK,
+            "slice_ok": slice_ok, "examples_checked": examples_checked,
+            "stock": stock, "candidate": candidate, "bit_differences": diffs}
+
+
 def kernels(run, device):
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                             torch.profiler.ProfilerActivity.CUDA]) as prof:
-        run()
+        result = run()
         torch.cuda.synchronize(device)
     operators = sorted({event.key for event in prof.key_averages() if "scaled_dot_product" in event.key})
-    symbols = sorted({event.name for event in prof.events() if "flash" in event.name.lower()})
-    return {"operators": operators, "symbols": symbols}
+    symbols = sorted({event.name for event in prof.events() if event.device_type == torch.autograd.DeviceType.CUDA})
+    return result, {"operators": operators, "symbols": symbols}
 
 
-def load_fixture(core, tokenizer, cache):
+def load_fixture(core, tokenizer, cache, indices=EIGHT):
     import yaml
 
     bundle = cache / "data/core/eval_bundle"
@@ -110,7 +132,7 @@ def load_fixture(core, tokenizer, cache):
     random.Random(1337).shuffle(data)
     meta = {"task_type": "multiple_choice", "dataset_uri": task["dataset_uri"],
             "num_fewshot": task["num_fewshot"][0], "continuation_delimiter": task.get("continuation_delimiter", " ")}
-    prepared = {str(i): core.prepare_example(i, tokenizer, data[:16], meta, 2048) for i in EIGHT}
+    prepared = {str(i): core.prepare_example(i, tokenizer, data[:EXAMPLES_PER_TASK], meta, 2048) for i in indices}
     rows, starts, ends = prepared["6"]
     expanded = [row.copy() for row in rows]
     expanded[1].append(rows[3][-1])
@@ -119,58 +141,114 @@ def load_fixture(core, tokenizer, cache):
     return prepared
 
 
-def frozen(stock, model, kernel, prepared, plan, pad, device, width, window=-1, save=None):
+def capture_stock_attention(stock, model, prepared, pad, device, dispatch=None):
     original = F.scaled_dot_product_attention
     captured = []
 
     def capture(q, k, v, *args, **kwargs):
         if not captured:
-            captured.extend(t.detach() for t in (q, k, v))
+            run = partial(original, q, k, v, *args, **kwargs)
+            captured.extend(((q, k, v), run))
+            if dispatch is not None:
+                result, profile = kernels(run, device)
+                dispatch.update(profile)
+                return result
         return original(q, k, v, *args, **kwargs)
 
     with patch.object(F, "scaled_dot_product_attention", capture):
         stock_score(prepared, model, stock, device, pad)
-    assert captured
-    q, k, v = captured
-    def reference_attention():
+    if not captured:
+        raise RuntimeError("The stock #6 model did not call PyTorch SDPA")
+    return captured
+
+
+def stock_dispatch(captured, prepared, device, default):
+    qkv, run = captured
+    uses_adapted = ("aten::_scaled_dot_product_flash_attention" in default["operators"]
+                    and any("flash_fwd_kernel" in name for name in default["symbols"]))
+    default["uses_adapted_kernel_family"] = uses_adapted
+    default["note"] = ("Stock dispatched the nonsplit FlashAttention kernel family" if uses_adapted
+                       else "Stock did not dispatch the nonsplit FlashAttention kernel family adapted here")
+    try:
         with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-            if window < 0:
-                return original(q, k, v, is_causal=True, enable_gqa=q.size(1) != k.size(1))
+            _, forced = kernels(run, device)
+    except RuntimeError as error:
+        forced = {"error": str(error)}
+    return {"input_ids_shape": [len(prepared[0]), max(map(len, prepared[0]))],
+            "qkv_shapes": [list(t.shape) for t in qkv], "qkv_strides": [list(t.stride()) for t in qkv],
+            "default": default, "forced_flash_diagnostic": forced}
+
+
+def attention_differences(reference, packed, plan):
+    prompt_start, p = plan.prompt_table[0]
+    prefix_count = branch_count = 0
+    first = None
+    for _, row, start, length in plan.answer_table:
+        for logical, physical, size in ((0, prompt_start, p), (p, start, length)):
+            gold = reference[row, :, logical:logical + size].transpose(0, 1)
+            diff = bitwise(gold, packed[physical:physical + size]).reshape_as(gold)
+            count = int(diff.sum())
+            if logical == 0:
+                prefix_count += count
+            else:
+                branch_count += count
+            if count and first is None:
+                token, head, channel = diff.nonzero()[0].tolist()
+                first = {"stock_row": row, "logical_position": logical + token,
+                         "physical_position": physical + token, "head": head, "channel": channel}
+    return {"valid_attention_mismatches": prefix_count + branch_count,
+            "prefix_attention_mismatches": prefix_count, "branch_attention_mismatches": branch_count,
+            "first_attention_bit_difference": first}
+
+
+def frozen(captured, kernel, plan, device, width, window=-1):
+    (q, k, v), reference_attention = captured
+    if window >= 0:
+        def reference_attention():
             return torch.ops.aten._flash_attention_forward(
                 *(t.transpose(1, 2) for t in (q, k, v)), None, None,
                 plan.stock_width, plan.stock_width, 0.0, False, False,
                 scale=0.125, window_size_left=window, window_size_right=0,
             )[0].transpose(1, 2)
 
-    reference = reference_attention()
     p = plan.prompt_table[0][1]
     valid = len(plan.tokens)
-    for t in (q, k, v):
-        assert not bitwise(t[:, :, :p], t[:1, :, :p].expand_as(t[:, :, :p])).any()
 
     def merge(t, padding):
         rows = [t[0, :, :p], *(t[i, :, p:p+length] for _, i, _, length in plan.answer_table)]
         flat = torch.cat(rows, dim=1).transpose(0, 1).contiguous()
         return F.pad(flat, (0, 0, 0, 0, 0, width - valid), value=padding)
 
-    gold = merge(reference, 0)[:valid]
     meta = [torch.tensor(t, dtype=torch.int32, device=device) for t in (plan.prompt_table, plan.answer_table)]
     first = [merge(t, 0) for t in (q, k, v)]
-    changed = [merge(t, 2) for t in (q, k, v)]
     run = lambda: kernel.forward(*first, *meta, plan.stock_width, 0.125, window)
-    other = kernel.forward(*changed, *meta, plan.stock_width, 0.125, window)[:valid]
+    return run, reference_attention, first, meta, merge
+
+
+def check_frozen(captured, kernel, plan, device, width, *, window=-1, save=None, forced_flash=False):
+    run, reference_attention, first, meta, merge = frozen(captured, kernel, plan, device, width, window)
+    reference = reference_attention()
+    qkv, _ = captured
+    valid = len(plan.tokens)
+    p = plan.prompt_table[0][1]
     out = run()[:valid]
-    diff = bitwise(gold, out).reshape_as(out)
-    first_bad = diff.nonzero()
+    changed = [merge(t, 2) for t in qkv]
+    other = kernel.forward(*changed, *meta, plan.stock_width, 0.125, window)[:valid]
+    result = attention_differences(reference, out, plan)
+    result["prefix_qkv_mismatches"] = sum(
+        int(bitwise(t[:, :, :p], t[:1, :, :p].expand_as(t[:, :, :p])).sum()) for t in qkv)
+    result["padding_mutation_mismatches"] = int(bitwise(out, other).sum())
+    if forced_flash:
+        try:
+            with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                forced = reference_attention()
+            result["forced_flash_diagnostic"] = attention_differences(forced, out, plan)
+        except RuntimeError as error:
+            result["forced_flash_diagnostic"] = {"error": str(error)}
     if save is not None:
         torch.save({"qkv": [t.cpu() for t in first], "prompts": meta[0].cpu(), "answers": meta[1].cpu(),
-                    "stock": gold.cpu(), "candidate": out.cpu()}, save)
-    return {"valid_attention_mismatches": int(diff.sum()),
-            "first_attention_bit_difference": None if not first_bad.numel() else {
-                "logical_position": plan.positions[first_bad[0, 0].item()],
-                "physical_position": first_bad[0, 0].item(), "head": first_bad[0, 1].item(),
-            },
-            "padding_mutation_mismatches": int(bitwise(out, other).sum())}, run, reference_attention
+                    "stock": reference.cpu(), "candidate": out.cpu()}, save)
+    return result, run
 
 
 def trace_operation(stock, model, prepared, plan, kernel, option, device, pad, width):
@@ -246,37 +324,38 @@ def measure(run, device, *, event=False, repeats=3):
             raw.append(begin.elapsed_time(end) / 20)
         else:
             start = perf_counter()
-            result = run()
+            run()
             torch.cuda.synchronize(device)
             raw.append(perf_counter() - start)
-    timing = {"median": median(raw), "samples": raw}
-    if not event:
-        timing["scores"] = result.get("scores", result)
-    return timing
+    return {"median": median(raw), "samples": raw}
 
 
-def fixtures(stock, prefix, model, tokenizer, cache, device, kernel, output):
-    rows = load_fixture(prefix, tokenizer, cache)
-    pad = tokenizer.get_bos_token_id()
-    out = {}
+def fixtures(stock, model, rows, pad, device, kernel, output, out, *, require_kernel):
     for question, prepared in rows.items():
         plan = layout(prepared)
         reason = fallback_reason(plan, model, device, kernel)
         entry = out[question] = {"fallback": reason, "widths": {},
                                  "stock_shape": [len(prepared[0]), max(map(len, prepared[0]))]}
+        if reason:
+            if require_kernel:
+                raise RuntimeError(f"Fixture {question} fell back to stock: {reason}")
+            continue
+        captured = capture_stock_attention(stock, model, prepared, pad, device)
         ref = stock_score(prepared, model, stock, device, pad)
         entry["stock_repeat"] = differences(ref, stock_score(prepared, model, stock, device, pad))
-        if reason:
-            continue
         for width in (len(plan.tokens), 1024):
             save = output / "q6-frozen.pt" if question == "6" and width == 1024 else None
-            saved, call, stock_call = frozen(stock, model, kernel, prepared, plan, pad, device, width, save=save)
+            row = entry["widths"][str(width)] = {"packed_tokens": len(plan.tokens)}
+            call, *_ = frozen(captured, kernel, plan, device, width)
+            _, row["dispatch"] = kernels(call, device)
+            if not any("gptlab_core_fa2" in symbol for symbol in row["dispatch"]["symbols"]):
+                entry["fallback"] = "custom_kernel_not_dispatched"
+                raise RuntimeError(f"Fixture {question} width {width} did not dispatch the custom kernel")
+            saved, _ = check_frozen(captured, kernel, plan, device, width, save=save,
+                                    forced_flash=question == "6")
             result = score(plan, model, kernel, device, pad, width)
-            row = entry["widths"][str(width)] = saved | differences(ref, result)
-            row["kernel_ms"] = measure(call, device, event=True, repeats=5)
-            row["stock_kernel_ms"] = measure(stock_call, device, event=True, repeats=5)
-            row["dispatch"] = kernels(call, device)
-            if row["answer_nlls"] or row["scored_logits"] or row["token_nlls"]:
+            row.update(saved | differences(ref, result))
+            if any(row[k] for k in BIT_CHECKS):
                 option = next(i for i in range(len(ref[0])) if bitwise(ref[0][i], result[0][i]).any() or
                               bitwise(ref[1][i], result[1][i]).any() or bitwise(ref[2][i], result[2][i]).any())
                 row["first_difference"] = trace_operation(stock, model, prepared, plan, kernel, option,
@@ -285,14 +364,23 @@ def fixtures(stock, prefix, model, tokenizer, cache, device, kernel, output):
             mutated, starts, ends = prepared
             mutated = [list(row) for row in mutated]
             mutated[1][starts[1]] = (mutated[1][starts[1]] + 1) % model.config.vocab_size
-            entry["sliding_window"], _, _ = frozen(stock, model, kernel, prepared, plan, pad,
-                                                 device, 1024, window=3)
+            entry["sliding_window"], _ = check_frozen(captured, kernel, plan, device, 1024, window=3)
             base = score(plan, model, kernel, device, pad)
             alt = score(layout((mutated, starts, ends)), model, kernel, device, pad)
             entry["sibling_mutation_logits_mismatches"] = sum(
                 int(bitwise(base[0][i], alt[0][i]).sum()) for i in (0, 2, 3)
             )
-    return out
+
+
+def fixtures_passed(fixtures):
+    attention_checks = ("valid_attention_mismatches", "padding_mutation_mismatches", "prefix_qkv_mismatches")
+    return bool(fixtures) and all(item["fallback"] is None and len(item["widths"]) == 2
+               and not any(item["stock_repeat"][key] for key in BIT_CHECKS)
+               and all(not any(row[key] for key in (*BIT_CHECKS, *attention_checks))
+                       for row in item["widths"].values())
+               and not item.get("sibling_mutation_logits_mismatches", 0)
+               and not any(item.get("sliding_window", {}).get(key, 0) for key in attention_checks)
+               for item in fixtures.values())
 
 
 def candidate_evaluation(stock, prefix, model, tokenizer, device, kernel, *, audit=False):
@@ -303,46 +391,53 @@ def candidate_evaluation(stock, prefix, model, tokenizer, device, kernel, *, aud
     pad = tokenizer.get_bos_token_id()
 
     def example(i, model, tokenizer, data, device, meta):
-        if meta["task_type"] != "multiple_choice":
+        multiple_choice = meta["task_type"] == "multiple_choice"
+        if not multiple_choice:
             counts["stock_other_task"] += 1
-            return fallback(i, model, tokenizer, data, device, meta)
+            if not audit:
+                return fallback(i, model, tokenizer, data, device, meta)
         prepared = prefix.prepare_example(i, tokenizer, data, meta, model.max_seq_len)
-        plan = layout(prepared)
-        reason = fallback_reason(plan, model, device, kernel)
+        plan = layout(prepared) if multiple_choice else None
+        reason = fallback_reason(plan, model, device, kernel) if multiple_choice else "other_task"
         kind = "one_token" if all(b - a == 1 for a, b in zip(*prepared[1:])) else "multi_token"
+        if multiple_choice:
+            if audit:
+                cohorts.setdefault(kind, []).append((meta["dataset_uri"], i))
+            counts[f"questions_{kind}"] += 1
+            if reason:
+                counts[f"stock_{reason}"] += 1
+                counts[f"fallback_{kind}"] += 1
+            else:
+                counts[f"kernel_{kind}"] += 1
+        result = None if reason else score(plan, model, kernel, device, pad)
         if audit:
-            cohorts.setdefault(kind, []).append((meta["dataset_uri"], i))
-        counts[f"questions_{kind}"] += 1
-        if reason:
-            counts[f"stock_{reason}"] += 1
-            counts[f"fallback_{kind}"] += 1
-        else:
-            counts[f"kernel_{kind}"] += 1
-        if audit or reason:
+            counts["examples_checked"] += 1
             ref = stock_score(prepared, model, stock, device, pad)
-        result = ref if reason else score(plan, model, kernel, device, pad)
-        if audit:
             again = stock_score(prepared, model, stock, device, pad)
             repeat = differences(ref, again)
-            if repeat["scored_logits"] or repeat["token_nlls"] or repeat["answer_nlls"] or repeat["winner_flip"]:
+            if any(repeat[k] for k in BIT_CHECKS):
                 stock_runs.append({"dataset": meta["dataset_uri"], "index": i, **repeat})
-            diff = differences(ref, result)
-            counts["bits_mismatched_answer_nlls"] += diff["answer_nlls"]
-            counts["winner_flips"] += diff["winner_flip"]
-            counts[f"{kind}_nll_mismatches"] += diff["answer_nlls"]
-            counts[f"{kind}_winner_flips"] += diff["winner_flip"]
-            if (diff["scored_logits"] or diff["token_nlls"] or diff["answer_nlls"] or diff["winner_flip"]):
+            comparison = again if result is None else result
+            diff = differences(ref, comparison)
+            for key in BIT_CHECKS:
+                counts[key] += diff[key]
+            if multiple_choice:
+                counts[f"{kind}_nll_mismatches"] += diff["answer_nlls"]
+                counts[f"{kind}_winner_flips"] += diff["winner_flip"]
+            if any(diff[k] for k in BIT_CHECKS):
                 entry = {"dataset": meta["dataset_uri"], "index": i, "kind": kind, **diff}
-                if not changes:
-                    option = next(j for j in range(len(ref[0])) if bitwise(ref[0][j], result[0][j]).any() or
-                                  bitwise(ref[1][j], result[1][j]).any() or bitwise(ref[2][j], result[2][j]).any())
+                if result is not None and not any("first_difference" in change for change in changes):
+                    option = next(j for j in range(len(ref[0])) if bitwise(ref[0][j], comparison[0][j]).any() or
+                                  bitwise(ref[1][j], comparison[1][j]).any() or bitwise(ref[2][j], comparison[2][j]).any())
                     entry["first_difference"] = trace_operation(stock, model, prepared, plan, kernel, option,
                                                                device, pad, len(plan.tokens))
                 changes.append(entry)
+        if result is None:
+            return fallback(i, model, tokenizer, data, device, meta)
         return bool(result[3].item() == data[i]["gold"])
 
     with patch.object(stock, "evaluate_example", example):
-        scores = stock.evaluate_core(model, tokenizer, device, max_per_task=16)
+        scores = stock.evaluate_core(model, tokenizer, device, max_per_task=EXAMPLES_PER_TASK)
     return {"counts": dict(counts), "changed": changes, "stock_repeat_changes": stock_runs,
             "cohorts": cohorts, "scores": scores}
 
@@ -385,28 +480,52 @@ def main():
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--kernel", action="store_true")
+    parser.add_argument("--preflight-only", action="store_true",
+                        help="Compile and verify dispatch and parity on the two #6 fixtures, then exit")
     args = parser.parse_args()
+    if args.preflight_only and not args.kernel:
+        parser.error("--preflight-only requires --kernel")
     args.cache = args.cache.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     os.environ.update(GPTLAB_CACHE_DIR=str(args.cache), DEVELOPMENT="0")
     sys.modules["kernels"] = None
-    import transformers
+
+    device = torch.device(args.device)
+    if device.type != "cuda":
+        parser.error("This benchmark requires a CUDA device")
+    path = args.output / "report.json"
+    report = {"master": MASTER, "pr61": PACKED, "pr62": PREFIX, "model": MODEL, "flash_attention": FA2,
+              "cutlass": CUTLASS, "torch": torch.__version__, "cuda": torch.version.cuda,
+              "dtype": "bfloat16", "max_context": 2048, "preflight_only": args.preflight_only}
+    write(path, report)
+    torch.set_num_threads(1)
+    try:
+        torch.cuda.set_device(device)
+        report.update(device=torch.cuda.get_device_name(device), capability=torch.cuda.get_device_capability(device))
+        kernel, reason = build(args.cache / "core-h100-build", device) if args.kernel else (None, "flag_disabled")
+    except Exception as error:
+        report["kernel_status"] = "build_unavailable"
+        report["preflight"] = {"passed": False, "error": str(error)}
+        write(path, report)
+        raise
+    report["kernel_status"] = reason or "extension_built"
+    if args.kernel and kernel is None:
+        report["preflight"] = {"passed": False, "fallback": reason}
+        write(path, report)
+        raise SystemExit(f"Cannot run the requested extension: {reason}")
+    write(path, report)
 
     bundle = args.cache / "data/core/eval_bundle/core.yaml"
     if not bundle.exists():
         parser.error(f"Stage the CORE bundle at {bundle.parent}")
-    device = torch.device(args.device)
-    if device.type != "cuda":
-        parser.error("This benchmark requires a CUDA device")
-    torch.set_num_threads(1)
-    torch.cuda.set_device(device)
+    import transformers
+
+    report["transformers"] = transformers.__version__
     repo = Path(__file__).resolve().parents[2]
     source = args.cache / "core-h100-source"
     source.mkdir(exist_ok=True)
     stock = core_module("stock_core", archive(repo, source, MASTER, "src"))
     prefix = core_module("prefix_core", archive(repo, source, PREFIX, "src"))
-    packed_dir = archive(repo, source, PACKED, "src", EXP61)
-    packed_core = core_module("packed_core", packed_dir)
     net = transformers.AutoModelForCausalLM.from_pretrained(
         "HuggingFaceTB/SmolLM2-360M", revision=MODEL, cache_dir=args.cache / "hf", dtype=torch.bfloat16,
         use_safetensors=True, attn_implementation="sdpa",
@@ -415,33 +534,52 @@ def main():
         "HuggingFaceTB/SmolLM2-360M", revision=MODEL, cache_dir=args.cache / "hf",
     ))
     model = Model(net).eval()
-    report = {"master": MASTER, "pr61": PACKED, "pr62": PREFIX, "model": MODEL, "flash_attention": FA2,
-              "cutlass": CUTLASS,
-              "device": torch.cuda.get_device_name(device), "capability": torch.cuda.get_device_capability(device),
-              "torch": torch.__version__, "cuda": torch.version.cuda, "transformers": transformers.__version__,
-              "dtype": "bfloat16", "questions": 352, "tasks": 22, "max_context": 2048}
-    path = args.output / "report.json"
-    write(path, report)
-    try:
-        kernel, reason = build(args.cache / "core-h100-build", device) if args.kernel else (None, "flag_disabled")
-    except (RuntimeError, OSError) as error:
-        report["build_error"] = str(error)
-        write(path, report)
-        raise
-    report["kernel_status"] = reason or "adapted stock FA2"
     pad = tokenizer.get_bos_token_id()
-    q6 = load_fixture(prefix, tokenizer, args.cache)["6"]
+    rows = load_fixture(prefix, tokenizer, args.cache, (6,) if args.preflight_only else EIGHT)
+    preflight_rows = {key: rows[key] for key in ("6", "6-unequal")}
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-            report["stock_dispatch"] = kernels(lambda: stock_score(q6, model, stock, device, pad), device)
-        if "aten::_scaled_dot_product_flash_attention" not in report["stock_dispatch"]["operators"]:
+        if args.kernel:
+            preflight = report["preflight"] = {"passed": False, "fixtures": {}}
+            try:
+                q6 = rows["6"]
+                default = {}
+                captured = capture_stock_attention(stock, model, q6, pad, device, default)
+                dispatch = report["stock_dispatch_q6"] = stock_dispatch(captured, q6, device, default)
+                print(dispatch["default"]["note"])
+                if not dispatch["default"]["symbols"]:
+                    raise RuntimeError("The profiler did not record a CUDA attention kernel for stock #6")
+                fixtures(stock, model, preflight_rows, pad, device, kernel, args.output,
+                         preflight["fixtures"], require_kernel=True)
+                preflight["passed"] = fixtures_passed(preflight["fixtures"])
+            except Exception as error:
+                preflight["error"] = str(error)
+                raise
+            finally:
+                write(path, report)
+            if not preflight["passed"]:
+                raise SystemExit(f"H100 preflight failed parity. See {path}")
+        if args.preflight_only:
+            print(f"H100 preflight passed. See {path}")
+            return
+
+        fixture_report = report["fixtures"] = {}
+        try:
+            fixtures(stock, model, {key: row for key, row in rows.items() if key not in preflight_rows},
+                     pad, device, kernel, args.output, fixture_report, require_kernel=False)
+        finally:
             write(path, report)
-            raise RuntimeError("Stock did not dispatch the pinned FlashAttention backend")
-        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-            report["fixtures"] = fixtures(stock, prefix, model, tokenizer, args.cache, device, kernel, args.output)
-            write(path, report)
-            report["audit"] = candidate_evaluation(stock, prefix, model, tokenizer, device, kernel, audit=True)
-            write(path, report)
+
+        stock_run = partial(stock.evaluate_core, model, tokenizer, device, max_per_task=EXAMPLES_PER_TASK)
+        audit = report["audit"] = candidate_evaluation(stock, prefix, model, tokenizer, device, kernel, audit=True)
+        checks = report["correctness"] = correctness(stock_run(), audit["scores"], audit)
+        checks["fixtures_passed"] = fixtures_passed(fixture_report)
+        checks["passed"] &= checks["fixtures_passed"]
+        write(path, report)
+        if not checks["slice_ok"]:
+            raise SystemExit(f"Expected {TASKS} CORE tasks of {EXAMPLES_PER_TASK} examples each. See {path}")
+
+        packed_dir = archive(repo, source, PACKED, "src", EXP61)
+        packed_core = core_module("packed_core", packed_dir)
 
         def run_packed():
             with pr61_import(packed_dir, packed_core) as comparison:
@@ -449,48 +587,42 @@ def main():
                                            width_buckets=(512, 1024, 2048, 2160))
 
         arms = {
-            "stock": partial(stock.evaluate_core, model, tokenizer, device, max_per_task=16),
+            "stock": stock_run,
             "pr61": run_packed,
-            "pr62": partial(prefix.evaluate_core, model, tokenizer, device, max_per_task=16, prefix_only=True),
+            "pr62": partial(prefix.evaluate_core, model, tokenizer, device,
+                            max_per_task=EXAMPLES_PER_TASK, prefix_only=True),
             "candidate": partial(candidate_evaluation, stock, prefix, model, tokenizer, device, kernel),
         }
-        report["runs"] = {}
+        questions = sum(row["num_examples"] for row in checks["stock"]["tasks"].values())
+        performance = report["performance"] = {"questions": questions, "runs": {}}
         for name, run in arms.items():
-            if name == "pr61":
-                timing = measure(run, device)
-            else:
-                with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-                    timing = measure(run, device)
-            timing["questions_per_second"] = 352 / timing["median"]
-            timing["speedup_vs_stock"] = report["runs"].get("stock", timing)["median"] / timing["median"]
-            report["runs"][name] = timing
+            timing = measure(run, device)
+            timing["questions_per_second"] = questions / timing["median"]
+            timing["speedup_vs_stock"] = performance["runs"].get("stock", timing)["median"] / timing["median"]
+            performance["runs"][name] = timing
             write(path, report)
-        report["multiple_choice_cohorts"] = {}
-        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-            for kind, ids in report["audit"]["cohorts"].items():
-                cohort = {name: cohort_timing(stock, arms[name], device, ids) for name in ("stock", "candidate")}
-                cohort["speedup_vs_stock"] = cohort["stock"]["median_seconds"] / cohort["candidate"]["median_seconds"]
-                report["multiple_choice_cohorts"][kind] = cohort
-                write(path, report)
-    counts = report["audit"]["counts"]
-    fixture_ok = all(item["fallback"] is None and all(
-        not row["valid_attention_mismatches"] and not row["padding_mutation_mismatches"]
-        and not row["scored_logits"] and not row["token_nlls"] and not row["answer_nlls"] and not row["winner_flip"]
-        and any("gptlab_core_fa2" in symbol for symbol in row["dispatch"]["symbols"])
-        for row in item["widths"].values()
-    ) and not item.get("sibling_mutation_logits_mismatches", 0)
-        and not any(item.get("sliding_window", {}).get(k, 0) for k in
-                    ("valid_attention_mismatches", "padding_mutation_mismatches"))
-        and not any(item["stock_repeat"][k] for k in ("scored_logits", "token_nlls", "answer_nlls", "winner_flip"))
-    for item in report["fixtures"].values())
-    report["acceptance_met"] = (
-        kernel is not None and fixture_ok and not report["audit"]["stock_repeat_changes"]
-        and counts.get("kernel_one_token", 0) + counts.get("kernel_multi_token", 0) > 0
-        and not counts.get("bits_mismatched_answer_nlls", 0) and not counts.get("winner_flips", 0)
-        and report["runs"]["candidate"]["scores"] == report["runs"]["stock"]["scores"]
-        and report["runs"]["candidate"]["median"] < report["runs"]["stock"]["median"]
-    )
+        performance["candidate_faster"] = performance["runs"]["candidate"]["speedup_vs_stock"] > 1
+        performance["multiple_choice_cohorts"] = {}
+        for kind, ids in audit["cohorts"].items():
+            cohort = {name: cohort_timing(stock, arms[name], device, ids) for name in ("stock", "candidate")}
+            cohort["speedup_vs_stock"] = cohort["stock"]["median_seconds"] / cohort["candidate"]["median_seconds"]
+            performance["multiple_choice_cohorts"][kind] = cohort
+            write(path, report)
+        if kernel is not None:
+            performance["fixture_kernel_ms"] = {}
+            for question, prepared in rows.items():
+                plan = layout(prepared)
+                if fallback_reason(plan, model, device, kernel):
+                    continue
+                captured = capture_stock_attention(stock, model, prepared, pad, device)
+                timings = performance["fixture_kernel_ms"][question] = {}
+                for width in (len(plan.tokens), 1024):
+                    custom, baseline, *_ = frozen(captured, kernel, plan, device, width)
+                    timings[str(width)] = {"candidate": measure(custom, device, event=True, repeats=5),
+                                           "stock": measure(baseline, device, event=True, repeats=5)}
     write(path, report)
+    if args.kernel and not checks["passed"]:
+        raise SystemExit(f"CORE correctness failed. Timing results are available in {path}")
 
 
 if __name__ == "__main__":

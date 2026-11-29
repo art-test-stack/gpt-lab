@@ -4,23 +4,29 @@ This experiment keeps master as the stock reference and runs the actual evaluato
 
 The opt-in CUDA extension starts from the exact FlashAttention source used by PyTorch 2.11.0. It keeps the 128-by-128 query/key tiles, MMA, and online softmax schedule. Each virtual stock row uses the answer table to address the shared prompt and its private tail directly. The flat model input supplies logical RoPE positions. Complete prefix tiles run once. An answer whose first token shares a tile with the end of the prompt computes that boundary tile with stock alignment, while the first answer owns its prefix writes. The benchmark retains per-token FP32 cross-entropy losses and applies stock's separate per-answer mean.
 
-The extension checks for sm90, PyTorch 2.11.0 with CUDA 12.8, and the matching development toolkit. The test model uses head dimension 64. The evaluator falls back to stock when cropped prefixes differ, the model or build is unsupported, or the stock split-KV heuristic selects a different accumulation schedule. The finite-window fixture uses the same stock FlashAttention forward with an explicit window.
+The extension checks for sm90, PyTorch 2.11.0 with CUDA 12.8, and the matching development toolkit. The test model uses head dimension 64. The evaluator falls back to stock when cropped prefixes differ, the model is unsupported, or the stock split-KV heuristic selects a different accumulation schedule. When `--kernel` is set, a build or dispatch failure stops preflight. The finite-window fixture uses stock FlashAttention with an explicit window.
 
-The two-span addressing follows the same idea as tiled KV-cache addressing in FA3. FA4's Hopper implementation also keeps masking and loads inside the attention tile. This experiment uses the stock arithmetic and dispatch shape as its parity reference. [Pinned FlashAttention build](https://github.com/pytorch/pytorch/tree/v2.11.0/third_party/flash-attention) · [FA3 Hopper mainloop](https://github.com/Dao-AILab/flash-attention/blob/main/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp) · [FA4 kernel source](https://github.com/Dao-AILab/flash-attention/blob/main/flash_attn/cute/flash_fwd.py)
+The two-span addressing follows the same idea as tiled KV-cache addressing in FA3. FA4's Hopper implementation also keeps masking and loads inside the attention tile. The reference runs unmodified master with default PyTorch SDPA dispatch. The report records the stock kernel family for #6 and includes forced FlashAttention diagnostics. [Pinned FlashAttention build](https://github.com/pytorch/pytorch/tree/v2.11.0/third_party/flash-attention) · [FA3 Hopper mainloop](https://github.com/Dao-AILab/flash-attention/blob/main/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp) · [FA4 kernel source](https://github.com/Dao-AILab/flash-attention/blob/main/flash_attn/cute/flash_fwd.py)
 
-## Run on an attached H100
+## Preflight on an attached H100
 
 From this checkout, set `CORE_CACHE` to the directory containing `data/core/eval_bundle/core.yaml`. The pinned model and source dependencies are cached there. The build uses Ninja and CUDA 12.8. Set `CUDA_HOME` if the toolkit is outside the standard path.
 
 ```bash
-git fetch origin refs/pull/61/head refs/pull/62/head && \
+git fetch origin refs/pull/62/head && \
 PYTHONPATH=src uv run --locked --extra gpu --group dev \
   python experiments/20261129-core-prefix-h100/benchmark.py \
   --device cuda:0 --cache "${CORE_CACHE:?set the cache path}" \
-  --output .tmp/codex/core-prefix-h100-results --kernel
+  --output .tmp/codex/core-prefix-h100-preflight --kernel --preflight-only
 ```
 
-`report.json` records the device and software versions, actual CUDA operators and symbols, fixture bit differences and their first traced stage, stock repeat checks for multiple-choice options, kernel timings, end-to-end timings, routing counts, and the acceptance result. `q6-frozen.pt` contains the captured BF16 layer-0 Q/K/V and outputs for inspection. The same command reruns the stock reference on the attached device.
+`report.json` records #6's stock input and Q/K/V shapes, CUDA kernel symbols, fallback status, and bitwise parity at tight width and 1,024. It checks the shared prompt against every stock row and checks each valid branch. It also runs the unequal-answer fixture with padding, sibling, and sliding-window checks. `q6-frozen.pt` contains the BF16 layer-0 tensors and outputs.
+
+## Full comparison
+
+After `preflight.passed` is true, run the same command without `--preflight-only` and use a separate output directory. Fetch `refs/pull/61/head` for the full comparison. The full run repeats preflight before it audits and times the evaluation.
+
+The `correctness` section checks the actual slice of 22 tasks with 16 examples each, deterministic per-task and aggregate scores, and bitwise scored logits, token NLLs, option NLLs, and winners. The `performance` section reports speedup independently using warmed runs.
 
 The one-token and multi-token timing breakdown uses a separate pass that synchronizes after each selected question and excludes task loading and aggregation. The all-task speedup uses complete evaluations.
 
