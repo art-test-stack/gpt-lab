@@ -1,6 +1,6 @@
 # Single-node GPU launchers
 
-Run these commands from the repository root. Set the Slurm partition, Modal Volume, or SSH alias to match your setup.
+Run these commands from the repository root. Set the Slurm partition and Modal Volume to match your setup.
 
 ```bash
 python3 launchers/slurm_train.py --partition gpu --gpus 2 --pr 64 -- \
@@ -9,7 +9,10 @@ python3 launchers/slurm_train.py --partition gpu --gpus 2 --pr 64 -- \
 python3 launchers/modal_train.py --gpu-type H100 --gpus 2 --volume gpt-lab --commit 710c8f98a6a5e5ee940df9d4f0eaa2c52d65099f -- \
   --model-name ic1 --run-name "launcher example" --depth 4 --board dummy --stop-after-step 5
 
-python3 launchers/nebius_train.py --host nebius-gpu --gpus 2 -- \
+uv run --no-project --env-file .env python launchers/nebius_train.py --gpus 2 -- \
+  --model-name ic1 --run-name "launcher example" --depth 4 --board dummy --stop-after-step 5
+
+uv run --no-project --env-file .env python launchers/hf_job_train.py --flavor h200x2 --gpus 2 --timeout 4h -- \
   --model-name ic1 --run-name "launcher example" --depth 4 --board dummy --stop-after-step 5
 ```
 
@@ -19,6 +22,17 @@ python3 launchers/nebius_train.py --host nebius-gpu --gpus 2 -- \
 | --- | --- |
 | Slurm | Run from a submit host with `sbatch`. The compute node needs `python3`, `git`, and `uv` on `PATH`. Put data and outputs on worker-visible storage, using the default cache `~/.cache/gpt_lab` or an exported absolute `GPTLAB_CACHE_DIR`. Slurm writes `slurm-<jobid>.out` by default in the submission directory. |
 | Modal | Run with the authenticated Modal Python SDK. The existing `--volume` mounts at `/gpt-lab-cache`, which is the worker cache, and persists data and outputs. Logs stream to the caller. |
-| Nebius | The SSH target needs `python3`, `git`, and `uv` on its remote `PATH`. The cache lives on that machine at `~/.cache/gpt_lab` or the absolute `GPTLAB_CACHE_DIR` set in the remote environment. Logs stream over SSH. |
+| Nebius | The VM needs `python3`, `git`, and `uv` on its remote `PATH`. Put the default `~/.cache/gpt_lab` or the remote `GPTLAB_CACHE_DIR` on persistent storage. Logs stream over SSH. |
+| Hugging Face Jobs | The job mounts one writable Hub Storage Bucket at `/cache/gpt_lab` for data, checkpoints, and other cached artifacts. Logs stream through the `hf` CLI. |
 
 Under the worker cache, place prepared Parquet shards in `data/climbmix-base` for these examples. Checkpoints go to `models/` by default. Use absolute worker paths for any inputs or outputs outside the cache or checkout.
+
+### Nebius setup
+
+Use an authenticated Nebius CLI and set `NEBIUS_INSTANCE_ID` in your local `.env`. Set `NEBIUS_SSH_TARGET` to the VM's SSH alias or `user@host`, or set `NEBIUS_SSH_USER` to discover the VM's public address after startup. With discovery, register the VM's SSH host key under its instance ID in `known_hosts`. SSH authentication must work without prompting.
+
+The launcher starts a stopped VM and reuses a running one. It attempts to stop the VM after training, failed startup or SSH, and Ctrl-C or termination. Use a VM dedicated to this run because shutdown also applies to a VM that was already running.
+
+### Hugging Face Jobs setup
+
+Use the `hf` CLI and set `HF_JOB_BUCKET` to the existing bucket's `namespace/bucket` in `.env`. Set `HF_JOB_NAMESPACE` there if submitting under an organization. Set `HF_TOKEN` for Hub authentication and `WANDB_API_KEY` if using W&B. The launcher passes configured tokens to the worker as Hugging Face Jobs secrets by name. Pick a `--gpus` count that matches the `--flavor`.
