@@ -88,11 +88,13 @@ RECOVER_OUTPUTS = """
 import json
 from pathlib import Path
 import sys
+from tempfile import mkdtemp
 
 from safetensors import SafetensorError, safe_open
 
 cache = Path(sys.argv[1])
-changed = set(json.load(sys.stdin))
+recovering = sys.argv[2] == 'recover'
+changed = set(json.load(sys.stdin)) if recovering else None
 
 def readable(path):
     if path.resolve() != path or not path.is_file():
@@ -108,40 +110,91 @@ def readable(path):
     return True
 
 def complete(step):
-    try:
-        metadata = json.loads((cache / step / 'checkpoint_meta.json').read_text(encoding='utf-8'))
-        layout, world_size = metadata['optimizer_state_layout'], metadata['world_size']
-    except (OSError, ValueError, TypeError, KeyError):
+    directory = cache / step
+    metadata_path = directory / 'checkpoint_meta.json'
+    required = ['model.safetensors']
+    if metadata_path.exists():
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
+            layout = metadata.get('optimizer_state_layout', metadata.get('mode'))
+            layout = {'ddp': 'full', 'shard': 'sharded'}.get(layout, layout)
+            world_size = metadata.get('world_size')
+            legacy = not recovering and 'optimizer_state_layout' not in metadata
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
+        required.append('checkpoint_meta.json')
+    elif recovering:
         return False
-    required = ['checkpoint_meta.json', 'model.safetensors', 'trainer_state.json',
-                'rng_state.safetensors', 'checkpoint_state.safetensors']
+    else:
+        # Older checkpoints predate the metadata file and use the worker layout.
+        world_size = int(sys.argv[3])
+        layout = 'sharded' if world_size > 1 else 'full'
+        legacy = True
+
+    def state_path(name):
+        path = step / name
+        if legacy and path.suffix == '.safetensors' and not (cache / path).exists():
+            for suffix in ('.pt', '.pth', '.pkl'):
+                candidate = path.with_suffix(suffix)
+                if (cache / candidate).exists():
+                    return candidate
+        return path
+
+    if not legacy or (cache / state_path('checkpoint_state.safetensors')).exists():
+        required.append('checkpoint_state.safetensors')
+    if (cache / state_path('scaler.safetensors')).exists():
+        required.append('scaler.safetensors')
+    if not legacy or layout == 'full':
+        required.extend(('trainer_state.json', 'rng_state.safetensors'))
     if layout == 'full':
         required.append('optim.safetensors')
-    elif layout == 'sharded' and type(world_size) is int and 0 < world_size <= len(changed):
+    elif layout == 'sharded' and type(world_size) is int and 0 < world_size <= len(list(directory.iterdir())):
         for rank in range(world_size):
-            required.extend((f'optim_rank{rank}.safetensors', f'trainer_state_rank{rank}.json',
-                             f'rng_state_rank{rank}.safetensors'))
+            trainer, rng = f'trainer_state_rank{rank}.json', f'rng_state_rank{rank}.safetensors'
+            if legacy:
+                if not (directory / trainer).exists():
+                    trainer = 'trainer_state.json'
+                if not (cache / state_path(rng)).exists():
+                    rng = 'rng_state.safetensors'
+            required.extend((f'optim_rank{rank}.safetensors', trainer, rng))
     else:
         return False
-    if (cache / step / 'scaler.safetensors').exists():
-        required.append('scaler.safetensors')
-    return all((step / name).as_posix() in changed and readable(cache / step / name) for name in required)
+    return all((not recovering or path.as_posix() in changed) and readable(cache / path)
+               for path in map(state_path, required))
 
-recovered = []
-steps = {}
-for key in sorted(changed):
-    path = Path(key)
-    step = next((parent for parent in path.parents if parent.name.startswith('checkpoint_step_')), None)
-    if path.parts[0] == 'models' and step is not None:
-        if step not in steps:
-            steps[step] = complete(step)
-            if not steps[step]:
-                print(f'Leaving incomplete checkpoint in the worker cache: {step}', file=sys.stderr)
-        if not steps[step]:
-            continue
-    if readable(cache / path):
-        recovered.append(key)
-print(json.dumps(recovered))
+def is_checkpoint_step(path):
+    return (len(path.parts) >= 5 and path.parts[0] == 'models' and path.parent.name == 'base'
+            and path.name.startswith('checkpoint_step_'))
+
+def checkpoint_step(path):
+    return next((parent for parent in path.parents if is_checkpoint_step(parent)), None)
+
+steps = {step for key in changed or () if (step := checkpoint_step(Path(key))) is not None}
+for path in (cache / 'models').rglob('checkpoint_step_*'):
+    step = path.relative_to(cache)
+    if is_checkpoint_step(step) and path.is_dir() and (not recovering or not any(path.iterdir())):
+        steps.add(step)
+
+rejected = {step for step in steps if not complete(step)}
+if rejected:
+    quarantine = cache / '.gpt-lab-incomplete'
+    if quarantine.resolve() != quarantine:
+        raise SystemExit('Checkpoint quarantine must be inside the worker cache')
+    quarantine.mkdir(exist_ok=True)
+    batch = Path(mkdtemp(prefix='checkpoint-', dir=quarantine))
+    for step in sorted(rejected):
+        source = cache / step
+        if source.resolve() != source:
+            raise SystemExit(f'Cannot move a symlinked checkpoint directory: {step}')
+        destination = batch / step
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        source.rename(destination)
+        print(f'Quarantined incomplete checkpoint: {destination}', file=sys.stderr)
+
+if recovering:
+    recovered = [key for key in sorted(changed)
+                 if checkpoint_step(Path(key)) not in rejected and readable(cache / key)]
+    print(json.dumps(recovered))
 """
 
 
@@ -247,9 +300,9 @@ def record_cache_state(pending, state):
 
 def finish_cache_run(uv, checkout, env, bucket, cache, pending, before, *, recover):
     changed = [key for key, info in cache_files(cache).items() if before.get(key) != info]
-    if recover and changed:
+    if recover:
         checked = subprocess.run(
-            [*uv, "python", "-c", RECOVER_OUTPUTS, str(cache)], cwd=checkout, env=env,
+            [*uv, "python", "-c", RECOVER_OUTPUTS, str(cache), "recover"], cwd=checkout, env=env,
             input=json.dumps(changed), text=True, stdout=subprocess.PIPE,
         )
         if checked.returncode:
@@ -263,7 +316,7 @@ def finish_cache_run(uv, checkout, env, bucket, cache, pending, before, *, recov
     return publish_pending(uv, checkout, env, bucket, cache, pending, changed)
 
 
-def run_with_bucket(uv, command, checkout, env, bucket, cache, train_args):
+def run_with_bucket(uv, command, checkout, env, bucket, cache, train_args, *, gpus=1):
     pending = cache / ".gpt-lab-pending.json"
     if pending.exists():
         try:
@@ -291,6 +344,10 @@ def run_with_bucket(uv, command, checkout, env, bucket, cache, train_args):
     reconcile = [*uv, "python", "-c", RECONCILE_DATASET, bucket, str(cache), *train_args]
     if status := subprocess.call(reconcile, cwd=checkout, env=env):
         return status
+    if train_args[:1] == ["resume"]:
+        validate = [*uv, "python", "-c", RECOVER_OUTPUTS, str(cache), "resume", str(gpus)]
+        if status := subprocess.call(validate, cwd=checkout, env=env):
+            return status
 
     before = cache_files(cache)
     record_cache_state(pending, before)
@@ -346,7 +403,7 @@ def run_worker(sha, gpus, train_args, extras=()):
                 except BlockingIOError:
                     print("This worker cache is in use. Set a separate GPTLAB_CACHE_DIR.", file=sys.stderr)
                     return 1
-                return run_with_bucket(uv, command, checkout, env, bucket, cache, train_args)
+                return run_with_bucket(uv, command, checkout, env, bucket, cache, train_args, gpus=gpus)
         return subprocess.call(command, cwd=checkout, env=env)
 
 
