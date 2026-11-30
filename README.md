@@ -768,6 +768,8 @@ uv run torchrun --standalone --nproc-per-node=8 --no-python \
   gpt-lab train --model-name ic1 --run-name baseline --depth 12
 ```
 
+For single-node GPU training on Slurm, Modal, Nebius, or Hugging Face Jobs, see the [launcher setup and examples](launchers/README.md).
+
 Distributed utilities return a frozen `ComputeContext` through the
 `init_dist_groups()` and `get_comp_info()` functions. Pass it as `comp_info` and
 use attributes such as `.rank`, `.world_size`, `.device`, and `.compute_dtype`.
