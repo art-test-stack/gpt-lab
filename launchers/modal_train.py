@@ -1,6 +1,7 @@
 """Run single-node GPU training on Modal."""
 
 import argparse
+import os
 
 from _launch import cache_environment, parse_launch, run_worker
 
@@ -22,12 +23,14 @@ def main():
         .add_local_python_source("_launch")
     )
     app = modal.App("gpt-lab-train", include_source=False)
-    cache_env = cache_environment()
+    worker_env = cache_environment()
+    if wandb_key := os.environ.get("WANDB_API_KEY"):
+        worker_env["WANDB_API_KEY"] = wandb_key
     train = app.function(
         image=image,
         gpu=f"{args.gpu_type}:{args.gpus}",
         volumes={cache: modal.Volume.from_name(args.volume)},
-        secrets=[modal.Secret.from_dict(cache_env)] if cache_env else [],
+        secrets=[modal.Secret.from_dict(worker_env)] if worker_env else [],
         timeout=24 * 60 * 60,
     )(run_worker)
     with modal.enable_output(), app.run():

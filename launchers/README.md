@@ -21,7 +21,7 @@ At submission, `--pr NUMBER` pins the current PR head, including fork PRs, and `
 ## Provider setup
 
 - **Slurm** uses `sbatch` and writes `slurm-<jobid>.out` in the submission directory by default.
-- **Modal** needs an authenticated Python SDK. The existing `--volume` provides the persistent cache at `/gpt-lab-cache`.
+- **Modal** needs an authenticated Python SDK. The existing `--volume` provides the persistent cache at `/gpt-lab-cache`. Set `WANDB_API_KEY` in `.env` for W&B authentication.
 - **Nebius** needs an authenticated CLI and non-interactive SSH. Set `NEBIUS_INSTANCE_ID` and either `NEBIUS_SSH_TARGET` (alias or `user@host`) or `NEBIUS_SSH_USER` for public IP discovery. For discovery, register the host key under the instance ID in `known_hosts`. The launcher starts a stopped VM and attempts shutdown after success, failure, or interruption, even if the VM was already running. Use a dedicated VM.
 - **Hugging Face Jobs** needs the `hf` CLI and a `--gpus` count matching `--flavor`. It mounts the bucket at `/cache/gpt_lab`. `HF_JOB_NAMESPACE` selects an organization, `WANDB_API_KEY` enables W&B authentication, and `HF_JOB_BUCKET` is a fallback for the shared bucket setting. Configured tokens are passed by name as job secrets.
 
