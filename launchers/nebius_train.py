@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -14,6 +15,15 @@ import sys
 import time
 
 from _launch import cache_environment, parse_launch, worker_command
+
+
+IDENTITY_COMMAND = shlex.join([
+    "python3", "-c",
+    "from urllib.request import ProxyHandler, Request, build_opener\n"
+    "request = Request('http://metadata.nebius.internal/v1/instance-data/id', headers={'Metadata': 'true'})\n"
+    "with build_opener(ProxyHandler({})).open(request, timeout=4) as response:\n"
+    "    print(response.read(256).decode().strip())",
+])
 
 
 def instance(vm_id, action):
@@ -35,31 +45,41 @@ def status(vm_id):
         raise RuntimeError("Nebius returned no VM status") from None
 
 
-def wait_for_ssh(vm_id, target, user):
+def wait_for_ssh(vm_id, target, user, ssh_env):
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
         vm = status(vm_id)
         if vm.get("state") not in {"STARTING", "RUNNING"}:
             raise RuntimeError("Nebius VM left its startup or running state while waiting for SSH")
         if vm["state"] == "RUNNING":
-            ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+            ssh = [
+                "ssh", "-T", "-S", "none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                "-o", "StrictHostKeyChecking=yes", "-o", f"HostKeyAlias={vm_id}", "-o", "ForwardAgent=no",
+            ]
             host = target
             if not host:
                 for interface in vm.get("network_interfaces", []):
                     address = (interface.get("public_ip_address") or {}).get("address")
                     if address:
                         host = str(ipaddress.ip_interface(address).ip)
-                        ssh.extend(["-o", f"HostKeyAlias={vm_id}", "-l", user])
+                        ssh.extend(["-l", user])
                         break
             if host:
                 ssh.extend(["--", host])
                 try:
-                    if subprocess.run([*ssh, "true"], capture_output=True, timeout=10).returncode == 0:
-                        return ssh
+                    probe = subprocess.run(
+                        [*ssh, IDENTITY_COMMAND], stdin=subprocess.DEVNULL, env=ssh_env,
+                        capture_output=True, timeout=10, text=True,
+                    )
                 except subprocess.TimeoutExpired:
                     pass
+                else:
+                    if probe.returncode == 0:
+                        if probe.stdout.strip() != vm_id:
+                            raise RuntimeError("SSH target identity does not match NEBIUS_INSTANCE_ID")
+                        return ssh
         time.sleep(3)
-    raise RuntimeError("Timed out waiting for SSH on the Nebius VM")
+    raise RuntimeError("Timed out verifying Nebius VM identity over SSH. Check the SSH host key and VM metadata access.")
 
 
 def stop_vm(vm_id):
@@ -94,8 +114,11 @@ def main():
     if not shutil.which("nebius") or not shutil.which("ssh"):
         parser.error("nebius and ssh must be on PATH")
 
-    cache_env = cache_environment()
-    command = worker_command(sha, args.gpus, train_args, cache_from_stdin=bool(cache_env))
+    worker_env = cache_environment()
+    if wandb_key := os.environ.get("WANDB_API_KEY"):
+        worker_env["WANDB_API_KEY"] = wandb_key
+    ssh_env = {key: value for key, value in os.environ.items() if key not in {"HF_TOKEN", "WANDB_API_KEY"}}
+    command = worker_command(sha, args.gpus, train_args, extras=args.extra, environment_from_stdin=bool(worker_env))
     cache = Path.home() / ".cache" / "gpt-lab-launchers"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_path = cache / (hashlib.sha256(vm_id.encode()).hexdigest() + ".lock")
@@ -107,18 +130,22 @@ def main():
         state = status(vm_id).get("state")
         if state not in {"STOPPED", "STARTING", "RUNNING"}:
             raise RuntimeError("Nebius VM must be stopped, starting, or running")
+        started = verified = False
         try:
             if state == "STOPPED":
                 print("Starting the Nebius VM", flush=True)
                 instance(vm_id, "start")
-            ssh = wait_for_ssh(vm_id, target, user)
-            if cache_env:
-                return subprocess.run([*ssh, command], input=json.dumps(cache_env), text=True).returncode
-            return subprocess.call([*ssh, command])
+                started = True
+            ssh = wait_for_ssh(vm_id, target, user, ssh_env)
+            verified = True
+            if worker_env:
+                return subprocess.run([*ssh, command], input=json.dumps(worker_env), env=ssh_env, text=True).returncode
+            return subprocess.call([*ssh, command], env=ssh_env)
         finally:
-            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                signal.signal(sig, signal.SIG_IGN)
-            stop_vm(vm_id)
+            if started or verified:
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                    signal.signal(sig, signal.SIG_IGN)
+                stop_vm(vm_id)
 
 
 if __name__ == "__main__":

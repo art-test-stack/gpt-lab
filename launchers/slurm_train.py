@@ -18,7 +18,7 @@ def main():
         value = getattr(args, name)
         if value is not None:
             command.append(f"--{name}={value}")
-    return subprocess.call([*command, "--wrap", worker_command(sha, args.gpus, train_args)])
+    return subprocess.call([*command, "--wrap", worker_command(sha, args.gpus, train_args, extras=args.extra)])
 
 
 if __name__ == "__main__":

@@ -34,7 +34,7 @@ def main():
         timeout=24 * 60 * 60,
     )(run_worker)
     with modal.enable_output(), app.run():
-        return train.remote(sha, args.gpus, train_args)
+        return train.remote(sha, args.gpus, train_args, args.extra)
 
 
 if __name__ == "__main__":

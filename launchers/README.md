@@ -18,17 +18,19 @@ uv run --no-project --env-file .env python launchers/hf_job_train.py --flavor h2
 
 At submission, `--pr NUMBER` pins the current PR head, including fork PRs, and `--commit SHA` pins a full SHA. The default is remote `master`. Workers fetch and verify the logged SHA, then use `uv run --locked --extra gpu` in a disposable checkout. Everything after `--` passes unchanged to `gpt-lab train`, including `resume`. Multiple GPUs use single-node `torchrun`.
 
+Add `--extra fp8` before `--` for FP8 training or to resume an FP8 checkpoint. Repeat `--extra NAME` for additional locked extras.
+
 ## Provider setup
 
 - **Slurm** uses `sbatch` and writes `slurm-<jobid>.out` in the submission directory by default.
 - **Modal** needs an authenticated Python SDK. The existing `--volume` provides the persistent cache at `/gpt-lab-cache`. Set `WANDB_API_KEY` in `.env` for W&B authentication.
-- **Nebius** needs an authenticated CLI and non-interactive SSH. Set `NEBIUS_INSTANCE_ID` and either `NEBIUS_SSH_TARGET` (alias or `user@host`) or `NEBIUS_SSH_USER` for public IP discovery. For discovery, register the host key under the instance ID in `known_hosts`. The launcher starts a stopped VM and attempts shutdown after success, failure, or interruption, even if the VM was already running. Use a dedicated VM.
+- **Nebius** needs an authenticated CLI and non-interactive SSH. Set `NEBIUS_INSTANCE_ID` and either `NEBIUS_SSH_TARGET` (alias or `user@host`) or `NEBIUS_SSH_USER` for public IP discovery. Register the VM's host key under its instance ID in `known_hosts`. The launcher checks VM metadata before training and sending `WANDB_API_KEY` from `.env`. On exit it stops a verified VM or one it successfully started. Use a dedicated VM.
 - **Hugging Face Jobs** needs the `hf` CLI and a `--gpus` count matching `--flavor`. It mounts the bucket at `/cache/gpt_lab`. `HF_JOB_NAMESPACE` selects an organization, `WANDB_API_KEY` enables W&B authentication, and `HF_JOB_BUCKET` is a fallback for the shared bucket setting. Configured tokens are passed by name as job secrets.
 
 Slurm and Nebius workers need `python3`, `git`, and `uv` on `PATH`, and a persistent cache at `~/.cache/gpt_lab` or an absolute `GPTLAB_CACHE_DIR`. Modal, Nebius, and Hugging Face Jobs stream logs to the caller.
 
 ## Cache and checkpoints
 
-Set `GPTLAB_CACHE_BUCKET=namespace/bucket` and give `HF_TOKEN` read and write access. Hugging Face Jobs uses a writable mount. Slurm, Modal, and Nebius sync `data/`, `models/`, and `tokenizers/` before training, then publish changed files under `models/`, `tokenizers/`, `output/`, and `runs/`. They use provider-local storage when the bucket is unset and retain local artifacts if publishing fails.
+Set `GPTLAB_CACHE_BUCKET=namespace/bucket` and give `HF_TOKEN` read and write access. Hugging Face Jobs uses a writable mount. Slurm, Modal, and Nebius sync `data/`, `models/`, and `tokenizers/` before training, then publish changed files under `models/`, `tokenizers/`, `output/`, and `runs/`. They use provider-local storage when the bucket is unset. Failed uploads stay pending in the worker cache and retry before its next sync to that bucket.
 
-For these examples, place prepared shards under `data/climbmix-base` in the cache. Checkpoints default to `models/`. Use separate caches and output paths for concurrent jobs, and absolute worker paths for files outside the cache or checkout.
+For these examples, place prepared shards under `data/climbmix-base`. With bucket sync, the selected dataset must exist in the bucket. Workers remove stale Parquet shards from that dataset's local directory. Checkpoints default to `models/`. Use separate caches and output paths for concurrent jobs, and absolute worker paths for files outside the cache or checkout.

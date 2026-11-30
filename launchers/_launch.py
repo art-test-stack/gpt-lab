@@ -1,6 +1,7 @@
 """Resolve a revision on the submitter and run it on a single worker."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,50 @@ REPOSITORY = "https://github.com/art-test-stack/gpt-lab.git"
 COMMIT_SHA = re.compile(r"[0-9a-fA-F]{40}")
 CACHE_INPUTS = ("data", "models", "tokenizers")
 CACHE_OUTPUTS = ("models", "tokenizers", "output", "runs")
+RECONCILE_DATASET = """
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+import sys
+
+from gpt_lab.cli.parser import build_parser
+from huggingface_hub import list_bucket_tree
+from huggingface_hub.errors import RemoteEntryNotFoundError
+
+try:
+    with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+        args = build_parser().parse_args(['train', *sys.argv[3:]])
+except SystemExit:
+    # The training command still handles help and argument errors.
+    raise SystemExit(0)
+
+name = Path(args.ds_name)
+if name.is_absolute():
+    raise SystemExit(0)
+if not name.parts or '..' in name.parts:
+    raise SystemExit('Expected a dataset path within the worker data cache')
+prefix = Path('data') / name
+dataset = Path(sys.argv[2]) / prefix
+if dataset.resolve() != dataset:
+    raise SystemExit('Cannot reconcile a symlinked dataset directory')
+
+try:
+    shards = set()
+    for item in list_bucket_tree(sys.argv[1], prefix=prefix.as_posix(), recursive=False):
+        path = Path(item.path)
+        if item.type == 'file' and path.parent == prefix and path.suffix == '.parquet':
+            shards.add(path.name)
+except RemoteEntryNotFoundError:
+    shards = set()
+
+if not shards:
+    raise SystemExit(f'Selected dataset has no Parquet shards in the bucket: {prefix}')
+if any(not (dataset / shard).is_file() for shard in shards):
+    raise SystemExit(f'Selected dataset is missing bucket shards after sync: {prefix}')
+for path in dataset.glob('*.parquet'):
+    if path.name not in shards:
+        path.unlink()
+"""
 
 
 def positive_int(value):
@@ -28,6 +73,8 @@ def positive_int(value):
 def parse_launch(parser):
     parser.usage = "%(prog)s [provider options] [--pr NUMBER | --commit SHA] -- [train arguments ...]"
     parser.add_argument("--gpus", type=positive_int, default=1, help="GPUs on one node (default: 1)")
+    parser.add_argument("--extra", action="append", default=[], metavar="NAME",
+                        help="additional locked dependency extra (repeatable; gpu is always enabled)")
     revision = parser.add_mutually_exclusive_group()
     revision.add_argument("--pr", type=positive_int, metavar="NUMBER", help="GitHub PR head")
     revision.add_argument("--commit", metavar="SHA", help="full Git commit SHA (default: remote master)")
@@ -82,23 +129,20 @@ def cache_files(cache):
     return files
 
 
-def run_with_bucket(uv, command, checkout, env, bucket, cache):
-    sync = [*uv, "hf", "buckets", "sync", f"hf://buckets/{bucket}", str(cache), "--no-delete"]
-    for directory in CACHE_INPUTS:
-        sync.extend(["--include", f"{directory}/*"])
-    if status := subprocess.call(sync, cwd=checkout, env=env):
-        print("Could not sync Hugging Face cache inputs", file=sys.stderr)
-        return status
-
-    before = cache_files(cache)
-    status = subprocess.call(command, cwd=checkout, env=env)
-    changed = [
-        (str(path), path.relative_to(cache).as_posix())
-        for path, info in cache_files(cache).items()
-        if before.get(path) != info
-    ]
-    if not changed:
-        return status
+def publish_pending(uv, checkout, env, bucket, cache, pending):
+    changed = []
+    try:
+        for key in json.loads(pending.read_text(encoding="utf-8")):
+            relative = Path(key)
+            path = cache / relative
+            if (not relative.parts or relative.parts[0] not in CACHE_OUTPUTS
+                    or path.resolve() != path or not path.is_file()):
+                print(f"Pending Hugging Face cache output is unavailable: {key}", file=sys.stderr)
+                return 1
+            changed.append((str(path), key))
+    except (OSError, ValueError, TypeError):
+        print(f"Could not read pending Hugging Face cache outputs: {pending}", file=sys.stderr)
+        return 1
 
     upload = "import json, sys; from huggingface_hub import batch_bucket_files\n"
     upload += "batch_bucket_files(bucket_id=sys.argv[1], add=json.load(sys.stdin))"
@@ -107,11 +151,47 @@ def run_with_bucket(uv, command, checkout, env, bucket, cache):
         input=json.dumps(changed), text=True,
     )
     if result.returncode:
-        print("Could not publish Hugging Face cache outputs", file=sys.stderr)
-    return status or result.returncode
+        print("Could not publish Hugging Face cache outputs. The next run will retry.", file=sys.stderr)
+    else:
+        pending.unlink()
+    return result.returncode
 
 
-def run_worker(sha, gpus, train_args):
+def run_with_bucket(uv, command, checkout, env, bucket, cache, train_args):
+    bucket_key = hashlib.sha256(bucket.encode()).hexdigest()
+    pending = cache / f".gpt-lab-pending-{bucket_key}.json"
+    if pending.exists():
+        if status := publish_pending(uv, checkout, env, bucket, cache, pending):
+            return status
+
+    sync = [*uv, "hf", "buckets", "sync", f"hf://buckets/{bucket}", str(cache), "--no-delete"]
+    for directory in CACHE_INPUTS:
+        sync.extend(["--include", f"{directory}/*"])
+    if status := subprocess.call(sync, cwd=checkout, env=env):
+        print("Could not sync Hugging Face cache inputs", file=sys.stderr)
+        return status
+    reconcile = [*uv, "python", "-c", RECONCILE_DATASET, bucket, str(cache), *train_args]
+    if status := subprocess.call(reconcile, cwd=checkout, env=env):
+        return status
+
+    before = cache_files(cache)
+    status = subprocess.call(command, cwd=checkout, env=env)
+    changed = [
+        path.relative_to(cache).as_posix()
+        for path, info in cache_files(cache).items()
+        if before.get(path) != info
+    ]
+    if not changed:
+        return status
+
+    staged = pending.with_suffix(".tmp")
+    staged.write_text(json.dumps(changed), encoding="utf-8")
+    staged.replace(pending)
+    published = publish_pending(uv, checkout, env, bucket, cache, pending)
+    return status or published
+
+
+def run_worker(sha, gpus, train_args, extras=()):
     with tempfile.TemporaryDirectory(prefix="gpt-lab-") as checkout:
         git = ["git", "-C", checkout]
         try:
@@ -129,7 +209,9 @@ def run_worker(sha, gpus, train_args):
             return 1
         print(f"Running gpt-lab commit: {sha}", flush=True)
 
-        uv = ["uv", "run", "--locked", "--extra", "gpu"]
+        uv = ["uv", "run", "--locked"]
+        for extra in dict.fromkeys(("gpu", *extras)):
+            uv.extend(["--extra", extra])
         command = uv.copy()
         if gpus > 1:
             command.extend(["torchrun", "--standalone", f"--nproc-per-node={gpus}", "--no-python"])
@@ -148,17 +230,20 @@ def run_worker(sha, gpus, train_args):
                 except BlockingIOError:
                     print("This worker cache is in use. Set a separate GPTLAB_CACHE_DIR.", file=sys.stderr)
                     return 1
-                return run_with_bucket(uv, command, checkout, env, bucket, cache)
+                return run_with_bucket(uv, command, checkout, env, bucket, cache, train_args)
         return subprocess.call(command, cwd=checkout, env=env)
 
 
-def worker_command(sha, gpus, train_args, *, cache_from_stdin=False):
+def worker_command(sha, gpus, train_args, *, extras=(), environment_from_stdin=False):
     # Slurm and SSH pass one shell command to the worker.
     source = Path(__file__).read_text(encoding="utf-8")
-    return shlex.join(["exec", "python3", "-c", source, sha, str(gpus), str(int(cache_from_stdin)), *train_args])
+    return shlex.join([
+        "exec", "python3", "-c", source, sha, str(gpus), str(int(environment_from_stdin)), json.dumps(extras), *train_args,
+    ])
 
 
 if __name__ == "__main__":
-    if sys.argv[3] == "1":
+    sha, gpu_count, load_environment, extra_json, *train_args = sys.argv[1:]
+    if load_environment == "1":
         os.environ.update(json.load(sys.stdin))
-    raise SystemExit(run_worker(sys.argv[1], int(sys.argv[2]), sys.argv[4:]))
+    raise SystemExit(run_worker(sha, int(gpu_count), train_args, json.loads(extra_json)))

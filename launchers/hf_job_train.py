@@ -31,7 +31,9 @@ def main():
         if os.environ.get(name):
             command.extend(["--secrets", name])
 
-    worker = "unset GPTLAB_CACHE_BUCKET; python -m pip install --quiet uv && " + worker_command(sha, args.gpus, train_args)
+    worker = "unset GPTLAB_CACHE_BUCKET; python -m pip install --quiet uv && " + worker_command(
+        sha, args.gpus, train_args, extras=args.extra,
+    )
     return subprocess.call([*command, "python:3.12-bookworm", "sh", "-c", worker])
 
 
