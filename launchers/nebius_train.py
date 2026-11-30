@@ -26,8 +26,9 @@ IDENTITY_COMMAND = shlex.join([
 ])
 
 
-def instance(vm_id, action):
-    timeout = 240 if action == "start" else 60
+def instance(vm_id, action, *, timeout=None):
+    if timeout is None:
+        timeout = 240 if action == "start" else 60
     command = [
         "nebius", "compute", "instance", action, "--id", vm_id,
         "--format", "json", "--no-progress", "--timeout", f"{timeout}s",
@@ -38,11 +39,14 @@ def instance(vm_id, action):
         raise RuntimeError(f"Nebius instance {action} failed") from None
 
 
-def status(vm_id):
+def status(vm_id, *, timeout=None):
     try:
-        return json.loads(instance(vm_id, "get"))["status"]
+        vm = json.loads(instance(vm_id, "get", timeout=timeout))["status"]
     except (ValueError, KeyError, TypeError):
         raise RuntimeError("Nebius returned no VM status") from None
+    if not isinstance(vm, dict):
+        raise RuntimeError("Nebius returned no VM status")
+    return vm
 
 
 def wait_for_ssh(vm_id, target, user, ssh_env):
@@ -98,6 +102,23 @@ def stop_vm(vm_id):
     raise RuntimeError("Could not confirm Nebius VM shutdown. Check its state in the Nebius console.")
 
 
+def start_took_effect(vm_id):
+    deadline = time.monotonic() + 15
+    state = None
+    while time.monotonic() < deadline:
+        try:
+            state = status(vm_id, timeout=5).get("state")
+        except RuntimeError:
+            state = None
+        if state in {"STARTING", "RUNNING", "STOPPING"}:
+            return True
+        time.sleep(2)
+    if state != "STOPPED":
+        print("Could not confirm the result of Nebius VM startup. Check its state in the Nebius console.",
+              file=sys.stderr)
+    return False
+
+
 def interrupted(signum, frame):
     raise SystemExit(128 + signum)
 
@@ -130,10 +151,11 @@ def main():
         state = status(vm_id).get("state")
         if state not in {"STOPPED", "STARTING", "RUNNING"}:
             raise RuntimeError("Nebius VM must be stopped, starting, or running")
-        started = verified = False
+        attempted_start = started = verified = False
         try:
             if state == "STOPPED":
                 print("Starting the Nebius VM", flush=True)
+                attempted_start = True
                 instance(vm_id, "start")
                 started = True
             ssh = wait_for_ssh(vm_id, target, user, ssh_env)
@@ -142,10 +164,11 @@ def main():
                 return subprocess.run([*ssh, command], input=json.dumps(worker_env), env=ssh_env, text=True).returncode
             return subprocess.call([*ssh, command], env=ssh_env)
         finally:
-            if started or verified:
+            if attempted_start or verified:
                 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                     signal.signal(sig, signal.SIG_IGN)
-                stop_vm(vm_id)
+                if started or verified or start_took_effect(vm_id):
+                    stop_vm(vm_id)
 
 
 if __name__ == "__main__":

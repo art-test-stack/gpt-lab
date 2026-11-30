@@ -20,11 +20,13 @@ CACHE_OUTPUTS = ("models", "tokenizers", "output", "runs")
 RECONCILE_DATASET = """
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 
 from gpt_lab.cli.parser import build_parser
-from huggingface_hub import list_bucket_tree
+from huggingface_hub import download_bucket_files, list_bucket_tree
 from huggingface_hub.errors import RemoteEntryNotFoundError
 
 try:
@@ -44,22 +46,102 @@ dataset = Path(sys.argv[2]) / prefix
 if dataset.resolve() != dataset:
     raise SystemExit('Cannot reconcile a symlinked dataset directory')
 
+shards = set()
+remote_metadata = None
 try:
-    shards = set()
     for item in list_bucket_tree(sys.argv[1], prefix=prefix.as_posix(), recursive=False):
         path = Path(item.path)
-        if item.type == 'file' and path.parent == prefix and path.suffix == '.parquet':
+        if item.type != 'file' or path.parent != prefix:
+            continue
+        if path.name == 'meta.json':
+            remote_metadata = item
+        elif path.suffix == '.parquet':
             shards.add(path.name)
 except RemoteEntryNotFoundError:
-    shards = set()
+    raise SystemExit(f'Selected dataset has no Parquet shards in the bucket: {prefix}') from None
 
 if not shards:
     raise SystemExit(f'Selected dataset has no Parquet shards in the bucket: {prefix}')
 if any(not (dataset / shard).is_file() for shard in shards):
     raise SystemExit(f'Selected dataset is missing bucket shards after sync: {prefix}')
+
+metadata_path = dataset / 'meta.json'
+if remote_metadata is None:
+    metadata_path.unlink(missing_ok=True)
+else:
+    with TemporaryDirectory(prefix='.gpt-lab-metadata-', dir=dataset) as folder:
+        downloaded = Path(folder) / 'meta.json'
+        download_bucket_files(sys.argv[1], files=[(remote_metadata, downloaded)], raise_on_missing_files=True)
+        try:
+            max_shards = json.loads(downloaded.read_text(encoding='utf-8')).get('max_shards')
+        except (AttributeError, ValueError):
+            raise SystemExit(f'Invalid bucket dataset metadata: {prefix}/meta.json') from None
+        if type(max_shards) is not int or max_shards != len(shards) - 1:
+            raise SystemExit(f'Bucket metadata max_shards disagrees with the Parquet manifest: {prefix}')
+        downloaded.replace(metadata_path)
+
 for path in dataset.glob('*.parquet'):
     if path.name not in shards:
         path.unlink()
+"""
+RECOVER_OUTPUTS = """
+import json
+from pathlib import Path
+import sys
+
+from safetensors import SafetensorError, safe_open
+
+cache = Path(sys.argv[1])
+changed = set(json.load(sys.stdin))
+
+def readable(path):
+    if path.resolve() != path or not path.is_file():
+        return False
+    try:
+        if path.suffix == '.json':
+            json.loads(path.read_text(encoding='utf-8'))
+        elif path.suffix == '.safetensors':
+            with safe_open(path, framework='np'):
+                pass
+    except (OSError, ValueError, SafetensorError):
+        return False
+    return True
+
+def complete(step):
+    try:
+        metadata = json.loads((cache / step / 'checkpoint_meta.json').read_text(encoding='utf-8'))
+        layout, world_size = metadata['optimizer_state_layout'], metadata['world_size']
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    required = ['checkpoint_meta.json', 'model.safetensors', 'trainer_state.json',
+                'rng_state.safetensors', 'checkpoint_state.safetensors']
+    if layout == 'full':
+        required.append('optim.safetensors')
+    elif layout == 'sharded' and type(world_size) is int and 0 < world_size <= len(changed):
+        for rank in range(world_size):
+            required.extend((f'optim_rank{rank}.safetensors', f'trainer_state_rank{rank}.json',
+                             f'rng_state_rank{rank}.safetensors'))
+    else:
+        return False
+    if (cache / step / 'scaler.safetensors').exists():
+        required.append('scaler.safetensors')
+    return all((step / name).as_posix() in changed and readable(cache / step / name) for name in required)
+
+recovered = []
+steps = {}
+for key in sorted(changed):
+    path = Path(key)
+    step = next((parent for parent in path.parents if parent.name.startswith('checkpoint_step_')), None)
+    if path.parts[0] == 'models' and step is not None:
+        if step not in steps:
+            steps[step] = complete(step)
+            if not steps[step]:
+                print(f'Leaving incomplete checkpoint in the worker cache: {step}', file=sys.stderr)
+        if not steps[step]:
+            continue
+    if readable(cache / path):
+        recovered.append(key)
+print(json.dumps(recovered))
 """
 
 
@@ -125,14 +207,14 @@ def cache_files(cache):
             except FileNotFoundError:
                 continue
             if stat.S_ISREG(info.st_mode):
-                files[path] = (info.st_mtime_ns, info.st_size)
+                files[path.relative_to(cache).as_posix()] = [info.st_mtime_ns, info.st_ctime_ns, info.st_size]
     return files
 
 
-def publish_pending(uv, checkout, env, bucket, cache, pending):
+def publish_pending(uv, checkout, env, bucket, cache, pending, keys):
     changed = []
     try:
-        for key in json.loads(pending.read_text(encoding="utf-8")):
+        for key in keys:
             relative = Path(key)
             path = cache / relative
             if (not relative.parts or relative.parts[0] not in CACHE_OUTPUTS
@@ -141,7 +223,7 @@ def publish_pending(uv, checkout, env, bucket, cache, pending):
                 return 1
             changed.append((str(path), key))
     except (OSError, ValueError, TypeError):
-        print(f"Could not read pending Hugging Face cache outputs: {pending}", file=sys.stderr)
+        print(f"Invalid pending Hugging Face cache outputs: {pending}", file=sys.stderr)
         return 1
 
     upload = "import json, sys; from huggingface_hub import batch_bucket_files\n"
@@ -157,16 +239,52 @@ def publish_pending(uv, checkout, env, bucket, cache, pending):
     return result.returncode
 
 
+def record_cache_state(pending, state):
+    staged = pending.with_suffix(".tmp")
+    staged.write_text(json.dumps(state), encoding="utf-8")
+    staged.replace(pending)
+
+
+def finish_cache_run(uv, checkout, env, bucket, cache, pending, before, *, recover):
+    changed = [key for key, info in cache_files(cache).items() if before.get(key) != info]
+    if recover and changed:
+        checked = subprocess.run(
+            [*uv, "python", "-c", RECOVER_OUTPUTS, str(cache)], cwd=checkout, env=env,
+            input=json.dumps(changed), text=True, stdout=subprocess.PIPE,
+        )
+        if checked.returncode:
+            return checked.returncode
+        changed = json.loads(checked.stdout)
+    if not changed:
+        pending.unlink()
+        return 0
+
+    record_cache_state(pending, changed)
+    return publish_pending(uv, checkout, env, bucket, cache, pending, changed)
+
+
 def run_with_bucket(uv, command, checkout, env, bucket, cache, train_args):
-    bucket_key = hashlib.sha256(bucket.encode()).hexdigest()
-    pending = cache / f".gpt-lab-pending-{bucket_key}.json"
+    pending = cache / ".gpt-lab-pending.json"
     if pending.exists():
-        if status := publish_pending(uv, checkout, env, bucket, cache, pending):
+        try:
+            state = json.loads(pending.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            print(f"Could not read pending Hugging Face cache outputs: {pending}", file=sys.stderr)
+            return 1
+        if isinstance(state, dict):
+            status = finish_cache_run(uv, checkout, env, bucket, cache, pending, state, recover=True)
+        elif isinstance(state, list):
+            status = publish_pending(uv, checkout, env, bucket, cache, pending, state)
+        else:
+            print(f"Invalid pending Hugging Face cache outputs: {pending}", file=sys.stderr)
+            return 1
+        if status:
             return status
 
     sync = [*uv, "hf", "buckets", "sync", f"hf://buckets/{bucket}", str(cache), "--no-delete"]
     for directory in CACHE_INPUTS:
         sync.extend(["--include", f"{directory}/*"])
+    sync.extend(["--exclude", "data/*/meta.json"])
     if status := subprocess.call(sync, cwd=checkout, env=env):
         print("Could not sync Hugging Face cache inputs", file=sys.stderr)
         return status
@@ -175,19 +293,9 @@ def run_with_bucket(uv, command, checkout, env, bucket, cache, train_args):
         return status
 
     before = cache_files(cache)
+    record_cache_state(pending, before)
     status = subprocess.call(command, cwd=checkout, env=env)
-    changed = [
-        path.relative_to(cache).as_posix()
-        for path, info in cache_files(cache).items()
-        if before.get(path) != info
-    ]
-    if not changed:
-        return status
-
-    staged = pending.with_suffix(".tmp")
-    staged.write_text(json.dumps(changed), encoding="utf-8")
-    staged.replace(pending)
-    published = publish_pending(uv, checkout, env, bucket, cache, pending)
+    published = finish_cache_run(uv, checkout, env, bucket, cache, pending, before, recover=status != 0)
     return status or published
 
 
@@ -221,7 +329,15 @@ def run_worker(sha, gpus, train_args, extras=()):
         if bucket := env.get("GPTLAB_CACHE_BUCKET"):
             import fcntl
 
-            cache = Path(env.get("GPTLAB_CACHE_DIR", "~/.cache/gpt_lab")).expanduser().resolve()
+            cache_root = Path(env.get("GPTLAB_CACHE_DIR", "~/.cache/gpt_lab")).expanduser().resolve()
+            bucket_key = hashlib.sha256(bucket.encode()).hexdigest()
+            if (cache_root / f".gpt-lab-pending-{bucket_key}.json").exists():
+                print("An older shared-cache upload needs manual recovery. Verify its checkpoint belongs to this bucket.",
+                      file=sys.stderr)
+            cache = cache_root / ".gpt-lab-buckets" / bucket_key
+            if cache.resolve() != cache:
+                print("The bucket cache must not use symlinked directories below GPTLAB_CACHE_DIR.", file=sys.stderr)
+                return 1
             cache.mkdir(parents=True, exist_ok=True)
             env["GPTLAB_CACHE_DIR"] = str(cache)
             with (cache / ".gpt-lab-cache.lock").open("a") as lock:
