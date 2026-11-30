@@ -85,6 +85,8 @@ for path in dataset.glob('*.parquet'):
         path.unlink()
 """
 RECOVER_OUTPUTS = """
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import sys
@@ -94,7 +96,7 @@ from safetensors import SafetensorError, safe_open
 
 cache = Path(sys.argv[1])
 recovering = sys.argv[2] == 'recover'
-changed = set(json.load(sys.stdin)) if recovering else None
+changed, created = (map(set, json.load(sys.stdin)) if recovering else (set(), set()))
 
 def readable(path):
     if path.resolve() != path or not path.is_file():
@@ -169,20 +171,39 @@ def is_checkpoint_step(path):
 def checkpoint_step(path):
     return next((parent for parent in path.parents if is_checkpoint_step(parent)), None)
 
-steps = {step for key in changed or () if (step := checkpoint_step(Path(key))) is not None}
-for path in (cache / 'models').rglob('checkpoint_step_*'):
-    step = path.relative_to(cache)
-    if is_checkpoint_step(step) and path.is_dir() and (not recovering or not any(path.iterdir())):
-        steps.add(step)
+def selected_steps():
+    try:
+        from gpt_lab.cli.commands.base import resolve_checkpoint
+        from gpt_lab.cli.parser import build_parser
+        from gpt_lab.model.checkpoint import _solve_run_name
 
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            args = resolve_checkpoint(build_parser().parse_args(['train', *sys.argv[4:]]))
+            model = (Path(args.model_dir or cache / 'models') / args.model_name).absolute()
+            if model.resolve() != model or not model.is_relative_to(cache / 'models'):
+                return set()
+            source = model / _solve_run_name(model, args.run_name) / 'base'
+    except (ImportError, SystemExit, FileNotFoundError, ValueError, IndexError):
+        # Leave missing or invalid selections to the trainer.
+        return set()
+    if source.resolve() != source:
+        return set()
+    return {path.relative_to(cache) for path in source.glob('checkpoint_step_*') if path.is_dir()}
+
+if recovering:
+    created = {Path(key) for key in created}
+    steps = created | {step for key in changed if (step := checkpoint_step(Path(key))) is not None}
+else:
+    steps = selected_steps()
 rejected = {step for step in steps if not complete(step)}
-if rejected:
+to_quarantine = rejected & created if recovering else rejected
+if to_quarantine:
     quarantine = cache / '.gpt-lab-incomplete'
     if quarantine.resolve() != quarantine:
         raise SystemExit('Checkpoint quarantine must be inside the worker cache')
     quarantine.mkdir(exist_ok=True)
     batch = Path(mkdtemp(prefix='checkpoint-', dir=quarantine))
-    for step in sorted(rejected):
+    for step in sorted(to_quarantine):
         source = cache / step
         if source.resolve() != source:
             raise SystemExit(f'Cannot move a symlinked checkpoint directory: {step}')
@@ -248,8 +269,9 @@ def cache_environment():
     return {}
 
 
-def cache_files(cache):
+def cache_snapshot(cache):
     files = {}
+    steps = []
     for directory in CACHE_OUTPUTS:
         folder = cache / directory
         if folder.is_symlink():
@@ -259,9 +281,13 @@ def cache_files(cache):
                 info = path.lstat()
             except FileNotFoundError:
                 continue
+            relative = path.relative_to(cache)
             if stat.S_ISREG(info.st_mode):
-                files[path.relative_to(cache).as_posix()] = [info.st_mtime_ns, info.st_ctime_ns, info.st_size]
-    return files
+                files[relative.as_posix()] = [info.st_mtime_ns, info.st_ctime_ns, info.st_size]
+            elif (directory == "models" and stat.S_ISDIR(info.st_mode) and len(relative.parts) >= 5
+                    and path.parent.name == "base" and path.name.startswith("checkpoint_step_")):
+                steps.append(relative.as_posix())
+    return {"files": files, "steps": steps}
 
 
 def publish_pending(uv, checkout, env, bucket, cache, pending, keys):
@@ -298,12 +324,16 @@ def record_cache_state(pending, state):
     staged.replace(pending)
 
 
-def finish_cache_run(uv, checkout, env, bucket, cache, pending, before, *, recover):
-    changed = [key for key, info in cache_files(cache).items() if before.get(key) != info]
+def finish_cache_run(uv, checkout, env, bucket, cache, pending, before, *, recover, quarantine=True):
+    after = cache_snapshot(cache)
+    before_files = before.get("files", before)
+    changed = [key for key, info in after["files"].items() if before_files.get(key) != info]
     if recover:
+        # Older snapshots tracked files only, so they cannot prove when a directory was created.
+        created = sorted(set(after["steps"]) - set(before["steps"])) if quarantine and "steps" in before else []
         checked = subprocess.run(
             [*uv, "python", "-c", RECOVER_OUTPUTS, str(cache), "recover"], cwd=checkout, env=env,
-            input=json.dumps(changed), text=True, stdout=subprocess.PIPE,
+            input=json.dumps([changed, created]), text=True, stdout=subprocess.PIPE,
         )
         if checked.returncode:
             return checked.returncode
@@ -318,6 +348,7 @@ def finish_cache_run(uv, checkout, env, bucket, cache, pending, before, *, recov
 
 def run_with_bucket(uv, command, checkout, env, bucket, cache, train_args, *, gpus=1):
     pending = cache / ".gpt-lab-pending.json"
+    resuming = train_args[:1] == ["resume"]
     if pending.exists():
         try:
             state = json.loads(pending.read_text(encoding="utf-8"))
@@ -325,7 +356,10 @@ def run_with_bucket(uv, command, checkout, env, bucket, cache, train_args, *, gp
             print(f"Could not read pending Hugging Face cache outputs: {pending}", file=sys.stderr)
             return 1
         if isinstance(state, dict):
-            status = finish_cache_run(uv, checkout, env, bucket, cache, pending, state, recover=True)
+            # Resume resolves its run after syncing inputs.
+            status = finish_cache_run(
+                uv, checkout, env, bucket, cache, pending, state, recover=True, quarantine=not resuming,
+            )
         elif isinstance(state, list):
             status = publish_pending(uv, checkout, env, bucket, cache, pending, state)
         else:
@@ -344,12 +378,12 @@ def run_with_bucket(uv, command, checkout, env, bucket, cache, train_args, *, gp
     reconcile = [*uv, "python", "-c", RECONCILE_DATASET, bucket, str(cache), *train_args]
     if status := subprocess.call(reconcile, cwd=checkout, env=env):
         return status
-    if train_args[:1] == ["resume"]:
-        validate = [*uv, "python", "-c", RECOVER_OUTPUTS, str(cache), "resume", str(gpus)]
+    if resuming:
+        validate = [*uv, "python", "-c", RECOVER_OUTPUTS, str(cache), "resume", str(gpus), *train_args]
         if status := subprocess.call(validate, cwd=checkout, env=env):
             return status
 
-    before = cache_files(cache)
+    before = cache_snapshot(cache)
     record_cache_state(pending, before)
     status = subprocess.call(command, cwd=checkout, env=env)
     published = finish_cache_run(uv, checkout, env, bucket, cache, pending, before, recover=status != 0)
