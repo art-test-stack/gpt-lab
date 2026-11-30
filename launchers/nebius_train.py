@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from _launch import parse_launch, worker_command
+from _launch import cache_environment, parse_launch, worker_command
 
 
 def instance(vm_id, action):
@@ -94,7 +94,8 @@ def main():
     if not shutil.which("nebius") or not shutil.which("ssh"):
         parser.error("nebius and ssh must be on PATH")
 
-    command = worker_command(sha, args.gpus, train_args)
+    cache_env = cache_environment()
+    command = worker_command(sha, args.gpus, train_args, cache_from_stdin=bool(cache_env))
     cache = Path.home() / ".cache" / "gpt-lab-launchers"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_path = cache / (hashlib.sha256(vm_id.encode()).hexdigest() + ".lock")
@@ -111,6 +112,8 @@ def main():
                 print("Starting the Nebius VM", flush=True)
                 instance(vm_id, "start")
             ssh = wait_for_ssh(vm_id, target, user)
+            if cache_env:
+                return subprocess.run([*ssh, command], input=json.dumps(cache_env), text=True).returncode
             return subprocess.call([*ssh, command])
         finally:
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

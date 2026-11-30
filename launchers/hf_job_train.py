@@ -13,9 +13,9 @@ def main():
     parser.add_argument("--timeout", help="job time limit, e.g. 4h")
     args, sha, train_args = parse_launch(parser)
 
-    bucket = os.environ.get("HF_JOB_BUCKET")
+    bucket = os.environ.get("GPTLAB_CACHE_BUCKET") or os.environ.get("HF_JOB_BUCKET")
     if not bucket:
-        parser.error("set HF_JOB_BUCKET to the cache bucket in .env")
+        parser.error("set GPTLAB_CACHE_BUCKET to the cache bucket in .env")
 
     cache = "/cache/gpt_lab"
     command = [
@@ -31,7 +31,7 @@ def main():
         if os.environ.get(name):
             command.extend(["--secrets", name])
 
-    worker = "python -m pip install --quiet uv && " + worker_command(sha, args.gpus, train_args)
+    worker = "unset GPTLAB_CACHE_BUCKET; python -m pip install --quiet uv && " + worker_command(sha, args.gpus, train_args)
     return subprocess.call([*command, "python:3.12-bookworm", "sh", "-c", worker])
 
 

@@ -2,7 +2,7 @@
 
 import argparse
 
-from _launch import parse_launch, run_worker
+from _launch import cache_environment, parse_launch, run_worker
 
 
 def main():
@@ -22,10 +22,12 @@ def main():
         .add_local_python_source("_launch")
     )
     app = modal.App("gpt-lab-train", include_source=False)
+    cache_env = cache_environment()
     train = app.function(
         image=image,
         gpu=f"{args.gpu_type}:{args.gpus}",
         volumes={cache: modal.Volume.from_name(args.volume)},
+        secrets=[modal.Secret.from_dict(cache_env)] if cache_env else [],
         timeout=24 * 60 * 60,
     )(run_worker)
     with modal.enable_output(), app.run():
