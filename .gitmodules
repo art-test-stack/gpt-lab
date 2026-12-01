@@ -1,3 +1,3 @@
 [submodule "eval-lab"]
 	path = eval-lab
-	url = https://github.com/art-test-stack/eval-lab.git
+	url = git@github.com:art-test-stack/eval-lab.git
