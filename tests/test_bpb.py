@@ -63,24 +63,23 @@ def _uneven_validation_worker(rank, rendezvous, cache):
                 assert (x >= 0).all()
                 targets.append(y[y >= 0].tolist())
                 batch_shapes.append(tuple(y.shape))
-                # Padding must contribute neither loss nor bytes.
-                return y.float().masked_fill(y < 0, float("nan"))
+                return y.float()
 
         batches = build_dataloader("uneven", batch_size=2, seq_len=4, tokenizer=Tokenizer(),
                                    cachedir=cache, comp_info=context, split="val", max_shards=0)
         targets, batch_shapes = [], []
         token_bytes = torch.arange(12)
-        result = compute_bpb(RecordingModel(), batches(include_partial=True), None, token_bytes, context)
-        assert targets == ([[1, 2]] if rank == 0 else [list(range(3, 11)), [11]])
-        assert batch_shapes == ([(1, 4)] if rank == 0 else [(2, 4), (1, 4)])
-        assert result["loss"] == 6
+        result = compute_bpb(RecordingModel(), batches(), None, token_bytes, context)
+        assert targets == ([] if rank == 0 else [list(range(3, 11))])
+        assert batch_shapes == ([] if rank == 0 else [(2, 4)])
+        assert result["loss"] == 6.5
         assert result["bpb"] == pytest.approx(1 / math.log(2))
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo unavailable")
-def test_full_bpb_scores_each_target_across_uneven_parquet_ranks(tmp_path):
+def test_full_bpb_scores_complete_batches_across_uneven_parquet_ranks(tmp_path):
     dataset = tmp_path / "uneven"
     dataset.mkdir()
     with pq.ParquetWriter(dataset / "shard_00000.parquet", pa.schema([("text", pa.string())])) as writer:

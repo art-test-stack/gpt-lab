@@ -12,7 +12,7 @@ remain subject to their original license terms.
 - License copy: [LICENSES/nanochat-MIT.txt](LICENSES/nanochat-MIT.txt)
 - Affected material: `src/gpt_lab/evaluate/core.py`, portions of the training,
   model, configuration, checkpoint, data, and utility code that identify
-  nanochat as their source, and the `nanochat-tasks` Git submodule.
+  nanochat as their source, and the nanochat-derived tasks in the `eval-lab` Git submodule.
 
 ## modded-nanogpt
 

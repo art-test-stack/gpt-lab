@@ -14,6 +14,8 @@ Use `configs/` for experiment configuration, `scripts/` for runnable training, e
 
 Start each new experiment in its own `experiments/YYYYMMDD-experiment-name/` subfolder, using its start date and a short kebab-case name (for example, `experiments/20261031-h100-input-pipeline/`). Keep its entry points, checks, configuration fixtures, and notes together; keep disposable outputs under `.tmp/codex/`.
 
+Avoid hardcoded agent or machine-specific paths in code, CI, and documentation. Use the system or test runner’s temporary directory for disposable files. Accept caller-supplied paths for local datasets and saved results.
+
 ## Environment and Development Commands
 
 Use `pyproject.toml`, `.python-version`, and `uv.lock` as the source of truth for Python and dependencies. The current project targets Python 3.12.
@@ -41,6 +43,15 @@ For changes to distributed training, gradient accumulation, checkpointing, or da
 Performance claims must come from measurements. State the relevant model, sequence length, batch size, precision, device, and world size. Distinguish measured throughput or memory use from estimates such as FLOPs and MFU.
 
 Use small models and data samples for correctness checks. Keep long training runs and hardware benchmarks separate from routine tests.
+
+## Closing a feature or fix experiment
+
+Before merging a feature or fix developed in `experiments/YYYYMMDD-experiment-name/`:
+
+1. Integrate only the code the feature or fix needs into `src/gpt_lab/`. Reuse the existing entry point and keep the diff focused. The package and its regression tests must work after the experiment files are removed.
+2. Re-run the relevant benchmark through the integrated package entry point. Compare the baseline and integrated result on the same workload, configuration and hardware. Record both values with units, including regressions or unchanged results.
+3. Commit the final benchmark scripts and configuration before cleanup. In the very next commit, remove everything in that experiment directory except `README.md`. Use the deletion commit’s parent SHA for direct GitHub file links (`blob/<full-commit-SHA>/<path>`) to the exact benchmark files used.
+4. Keep the README brief: state the problem, the shipped change, the benchmark conditions and the before/after measurements. Link the archived files there and verify the links resolve. Keep the linked commit reachable after merge, for example by merging the PR with its commit history intact.
 
 ## Documentation and Pull Requests
 

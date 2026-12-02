@@ -161,9 +161,9 @@ quarter milestones when enabled. Set `--eval-core-every 0` to disable it
 independently and `--n-core-tokens` to set its per-task cap.
 
 At update `H`, training saves the checkpoint at zero-based index `H − 1`
-(`base/checkpoint_step_019489` at the reference horizon), then scores every
-eligible target in the held-out ClimbMix split,
-including each rank's final partial batch, on the eight training H100s.
+(`base/checkpoint_step_019489` at the reference horizon), then scores all
+complete batches in the held-out ClimbMix split on the eight training H100s.
+Each rank drops its final incomplete batch to keep the compiled model's input shape fixed.
 The pass writes `climbmix-full.json` in the run directory and logs
 `eval/bpb`, `eval/loss` (mean token NLL in nats), and
 `eval/full_endpoint_update` to the training W&B run. Training then exits.

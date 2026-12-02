@@ -306,7 +306,7 @@ def test_study_evaluation_resumes_saved_schedule(tmp_path, monkeypatch, bpb_ever
     def full_bpb(model, batches, budget, *, comp_info, token_bytes):
         assert endpoint.joinpath("model.safetensors").is_file()
         assert comp_info.world_size == 8 and budget is None and not model.training
-        val_loader.assert_called_with(include_partial=True)
+        val_loader.assert_called_with()
         calls.append(("full", trainer.state.completed_steps, budget))
         return bpb_result
 

@@ -74,7 +74,7 @@ class ExperimentTrainer(Trainer):
         try:
             with self._evaluation_timing("bpb"), self.val_context(model):
                 result = compute_bpb(
-                    model, self.val_loader(include_partial=True), None,
+                    model, self.val_loader(), None,
                     comp_info=self.config.comp_info, token_bytes=self.tokenizer.token_bytes,
                 )
         finally:
