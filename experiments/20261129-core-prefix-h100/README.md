@@ -22,6 +22,22 @@ PYTHONPATH=src uv run --locked --extra gpu --group dev \
 
 `report.json` records #6's stock input and Q/K/V shapes, CUDA kernel symbols, fallback status, and bitwise parity at tight width and 1,024. It checks the shared prompt against every stock row and checks each valid branch. It also runs the unequal-answer fixture with padding, sibling, and sliding-window checks. `q6-frozen.pt` contains the BF16 layer-0 tensors and outputs.
 
+## Native FA3 attention preflight
+
+The FA3 prototype uses the same Hopper tile sizes and logical row widths as eager stock FA3. Complete prompt K/V tiles are shared, and each answer gets its own copy of the tile that straddles the prompt and answer. The preflight keeps stock query rows and exercises the K/V loader on frozen Q/K/V. It checks the actual CUDA symbols, bitwise attention parity at tight width and 1,024, sibling isolation, padding, and the 511-token sliding-window fixture.
+
+Use the same H100 environment and CORE cache as above. The FA3 preflight builds against pinned Hopper and CUTLASS sources and writes its results to `report.json`.
+
+```bash
+git fetch origin refs/pull/62/head && \
+PYTHONPATH=src uv run --locked --extra gpu --group dev \
+  python experiments/20261129-core-prefix-h100/fa3_preflight.py \
+  --device cuda:0 --cache "${CORE_CACHE:?set the cache path}" \
+  --output .tmp/codex/core-fa3-preflight
+```
+
+This preflight leaves prompt-once execution through the full model for a later step. CUDA build and parity validation are pending.
+
 ## Full comparison
 
 After `preflight.passed` is true, run the same command without `--preflight-only` and use a separate output directory. Fetch `refs/pull/61/head` for the full comparison. The full run repeats preflight before it audits and times the evaluation.
