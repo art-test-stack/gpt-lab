@@ -383,7 +383,7 @@ def fixtures_passed(fixtures):
                for item in fixtures.values())
 
 
-def candidate_evaluation(stock, prefix, model, tokenizer, device, kernel, *, audit=False):
+def candidate_evaluation(stock, prefix, model, tokenizer, device, kernel, *, audit=False, prepare_kernel=None):
     counts = Counter()
     cohorts = {}
     changes, stock_runs = [], []
@@ -398,7 +398,12 @@ def candidate_evaluation(stock, prefix, model, tokenizer, device, kernel, *, aud
                 return fallback(i, model, tokenizer, data, device, meta)
         prepared = prefix.prepare_example(i, tokenizer, data, meta, model.max_seq_len)
         plan = layout(prepared) if multiple_choice else None
-        reason = fallback_reason(plan, model, device, kernel) if multiple_choice else "other_task"
+        selected = kernel
+        if prepare_kernel is not None and plan is not None:
+            selected = prepare_kernel(plan, device)
+            reason = None
+        else:
+            reason = fallback_reason(plan, model, device, kernel) if multiple_choice else "other_task"
         kind = "one_token" if all(b - a == 1 for a, b in zip(*prepared[1:])) else "multi_token"
         if multiple_choice:
             if audit:
@@ -409,7 +414,7 @@ def candidate_evaluation(stock, prefix, model, tokenizer, device, kernel, *, aud
                 counts[f"fallback_{kind}"] += 1
             else:
                 counts[f"kernel_{kind}"] += 1
-        result = None if reason else score(plan, model, kernel, device, pad)
+        result = None if reason else score(plan, model, selected, device, pad)
         if audit:
             counts["examples_checked"] += 1
             ref = stock_score(prepared, model, stock, device, pad)
@@ -429,7 +434,7 @@ def candidate_evaluation(stock, prefix, model, tokenizer, device, kernel, *, aud
                 if result is not None and not any("first_difference" in change for change in changes):
                     option = next(j for j in range(len(ref[0])) if bitwise(ref[0][j], comparison[0][j]).any() or
                                   bitwise(ref[1][j], comparison[1][j]).any() or bitwise(ref[2][j], comparison[2][j]).any())
-                    entry["first_difference"] = trace_operation(stock, model, prepared, plan, kernel, option,
+                    entry["first_difference"] = trace_operation(stock, model, prepared, plan, selected, option,
                                                                device, pad, len(plan.tokens))
                 changes.append(entry)
         if result is None:

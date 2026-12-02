@@ -1,4 +1,4 @@
-"""Probe stock-shaped Hopper FA3 attention with shared K/V tiles."""
+"""Compare stock Hopper FA3 to paged FA3 or single-prompt, branch-masked FA4."""
 import argparse
 from contextlib import ExitStack
 from importlib import import_module
@@ -161,7 +161,7 @@ def probe(native, extension, qkv, prompt, lengths, window, device):
     prefix_mismatches = sum(int(bitwise(t[0:1, :prompt].expand_as(t[:, :prompt]), t[:, :prompt]).sum())
                             for t in qkv)
 
-    def run(padded_width, padding, sibling=None):
+    def prepare_run(padded_width, padding, sibling=None):
         def compact(t):
             flat = torch.cat([t[0, :prompt], *(t[i, prompt:prompt + n] for i, n in enumerate(lengths))])
             if sibling is not None:
@@ -172,7 +172,7 @@ def probe(native, extension, qkv, prompt, lengths, window, device):
             return padded.index_select(0, mapping).view(-1, TILE, t.size(2), t.size(3))
 
         pages = [compact(t) for t in (stock_k, stock_v)]
-        return kernels(lambda: extension.forward(q, *pages, shared, q.size(-1) ** -0.5, window), device)
+        return lambda: extension.forward(q, *pages, shared, q.size(-1) ** -0.5, window)
 
     def compare(before, after, unaffected_only=False):
         count, first = 0, None
@@ -186,10 +186,13 @@ def probe(native, extension, qkv, prompt, lengths, window, device):
                 first = dict(answer=i, logical_position=position, head=head, channel=channel)
         return dict(mismatches=count, first=first)
 
-    tight, tight_profile = run(valid_tokens, 0)
-    wide, wide_profile = run(1024, 0)
-    padded, _ = run(1024, 17)
-    mutated, _ = run(valid_tokens, 0, sibling=0)
+    from masked_fa4 import warmed
+
+    tight_run = prepare_run(valid_tokens, 0)
+    tight, tight_profile = kernels(tight_run, device)
+    wide, wide_profile = kernels(prepare_run(1024, 0), device)
+    padded, _ = kernels(prepare_run(1024, 17), device)
+    mutated, _ = kernels(prepare_run(valid_tokens, 0, sibling=0), device)
     stock_symbols = [s for s in reference_profile["symbols"] if "FlashAttnFwdSm90" in s]
     custom_symbols = [s for s in tight_profile["symbols"] if "SharedFlashAttnFwdSm90" in s]
     wide_symbols = [s for s in wide_profile["symbols"] if "SharedFlashAttnFwdSm90" in s]
@@ -197,6 +200,7 @@ def probe(native, extension, qkv, prompt, lengths, window, device):
     matched_schedule = (custom_symbols == wide_symbols and
                         custom_symbols[0].replace("SharedFlashAttnFwdSm90", "FlashAttnFwdSm90") == stock_symbols[0])
     return dict(prompt=prompt, lengths=lengths, stock_width=width, window=window, shared_tiles=shared,
+                warm=warmed(tight_run, device, events=True),
                 prefix_qkv_bit_mismatches=prefix_mismatches, matched_stock_schedule=matched_schedule,
                 stock_symbols=stock_symbols, custom_symbols=custom_symbols,
                 tight_width=valid_tokens, tight=compare(reference, tight), wide=compare(reference, wide),
@@ -210,7 +214,11 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--cache", type=Path, required=True, help="Cache containing data/core/eval_bundle")
     parser.add_argument("--output", type=Path, required=True, help="Directory for the attention preflight report")
+    parser.add_argument("--arm", choices=("paged-fa3", "masked-fa4"), default="paged-fa3")
+    parser.add_argument("--core", action="store_true", help="Audit and time the 352-example slice after FA4 isolation checks")
     args = parser.parse_args()
+    if args.core and args.arm != "masked-fa4":
+        parser.error("--core applies to --arm masked-fa4")
     args.cache = args.cache.resolve()
     os.environ.update(GPTLAB_CACHE_DIR=str(args.cache), DEVELOPMENT="0")
 
@@ -228,21 +236,34 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     report_path = args.output / "report.json"
     checks = []
-    report = dict(source=SOURCE, cutlass=CUTLASS, stock=MASTER, model=MODEL, native_fa3=FA3,
+    report = dict(arm=args.arm, source=SOURCE, cutlass=CUTLASS, stock=MASTER, model=MODEL, native_fa3=FA3,
                   torch=torch.__version__, cuda=torch.version.cuda, gpu=torch.cuda.get_device_name(device),
                   fixtures=checks)
 
     def save():
         report_path.write_text(json.dumps(report, indent=2) + "\n")
 
-    report["status"] = "building"
-    save()
-    try:
-        extension = build(args.cache / "core-h100-source", device)
-    except Exception as error:
-        report.update(status="build_failed", error=str(error))
+    if torch.cuda.get_device_capability(device) != (9, 0):
+        parser.error("this comparison targets Hopper SM90")
+    if args.arm == "paged-fa3":
+        report["status"] = "building"
         save()
-        raise
+        try:
+            extension = build(args.cache / "core-h100-source", device)
+        except Exception as error:
+            report.update(status="build_failed", error=str(error))
+            save()
+            raise
+    else:
+        from masked_fa4 import MaskedFA4, probe as fa4_probe
+        from importlib.metadata import packages_distributions
+
+        report["backend"] = "FlexAttention FLASH (CuTeDSL)"
+        report["flash_packages"] = {name: version(name) for name in
+                                    packages_distributions().get("flash_attn", [])}
+        report["status"] = "loading_fa4"
+        save()
+        arm = MaskedFA4()
     repo = HERE.parents[1]
     source = args.cache / "core-h100-source"
     stock = core_module("stock_core", archive(repo, source, MASTER, "src"))
@@ -265,13 +286,46 @@ def main():
             synthetic.append(t)
         for name, qkv, p, lens, window in (("commonsense_qa_6", real, prompt, lengths, -1),
                                            ("unequal_window", synthetic, 511, unequal_lengths, 128)):
-            result = probe(native, extension, qkv, p, lens, window, device)
+            try:
+                if args.arm == "masked-fa4":
+                    result = fa4_probe(arm, native, qkv, p, lens, window, device)
+                else:
+                    result = probe(native, extension, qkv, p, lens, window, device)
+            except Exception as error:
+                report.update(status="fixture_error", fixture=name, error=str(error))
+                save()
+                raise
             checks.append(dict(fixture=name, **result))
             save()
-    failed = any(not item["matched_stock_schedule"] or not item["mutation_changed_own_answer"] or
-                 item["prefix_qkv_bit_mismatches"] or
-                 any(item[k]["mismatches"] for k in ("tight", "wide", "changed_padding", "changed_sibling"))
-                 for item in checks)
+    if args.arm == "masked-fa4":
+        failed = any(not item["bitwise_passed"] for item in checks)
+        if args.core and all(item["isolation_passed"] for item in checks):
+            from benchmark import EXAMPLES_PER_TASK, candidate_evaluation, correctness
+            from masked_fa4 import warmed
+
+            def candidate(audit=False):
+                return candidate_evaluation(stock, prefix, model, tokenizer, device, None,
+                                            audit=audit, prepare_kernel=arm.for_plan)
+
+            def reference():
+                return stock.evaluate_core(model, tokenizer, device, max_per_task=EXAMPLES_PER_TASK)
+
+            report["status"] = "checking_core"
+            save()
+            with torch.inference_mode():
+                audit = candidate(audit=True)
+                used = sum(audit["counts"].get("kernel_" + kind, 0) for kind in ("one_token", "multi_token"))
+                report["core"] = dict(audit=audit, comparison=correctness(reference(), audit["scores"], audit))
+                failed |= used == 0 or not report["core"]["comparison"]["passed"]
+                save()
+                if used and report["core"]["comparison"]["slice_ok"]:
+                    report["core"]["warm"] = {name: warmed(run, device, events=False) for name, run in
+                                              (("stock_fa3", reference), ("masked_fa4", candidate))}
+    else:
+        failed = any(not item["matched_stock_schedule"] or not item["mutation_changed_own_answer"] or
+                     item["prefix_qkv_bit_mismatches"] or
+                     any(item[k]["mismatches"] for k in ("tight", "wide", "changed_padding", "changed_sibling"))
+                     for item in checks)
     report["status"] = "failed" if failed else "passed"
     save()
     return int(failed)

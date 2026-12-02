@@ -38,6 +38,39 @@ PYTHONPATH=src uv run --locked --extra gpu --group dev \
 
 This preflight leaves prompt-once execution through the full model for a later step. CUDA build and parity validation are pending.
 
+## Masked FA4 comparison on the same H100
+
+Use the same stock FA3 revision, BF16 checkpoint, tokenizer and CORE cache as above. Stage
+a compatible `flash-attn-4` (`flash_attn.cute`) in the local benchmark environment before
+provisioning. The FA4 arm forces FlexAttention's `FLASH` backend. It runs independently of the
+paged FA3 extension build. Save each arm in a separate output directory.
+
+```bash
+PYTHONPATH=src .venv/bin/python experiments/20261129-core-prefix-h100/fa3_preflight.py \
+  --arm masked-fa4 --device cuda:0 --cache "${CORE_CACHE:?set the cache path}" \
+  --output .tmp/codex/core-masked-fa4 --core
+```
+
+The FA4 input contains one copy of the prompt and each answer once, with separate Q, K and V
+and no delimiter. The block mask uses branch-local positions for both causality and the left
+window. The two arms use identical layer-0 CommonsenseQA #6 inputs and the same seeded
+unequal-answer fixture (511 prompt tokens, left window 128). Each FA4 report includes the
+CUDA symbols, bit mismatches and maximum absolute attention error on valid tokens, sibling
+and padding perturbations, and tight/padded shapes. Stock and candidate timings come from
+unprofiled, warmed CUDA events. Preparation and the first FA4 call are timed separately.
+The paged FA3 arm reports its warmed dispatch time, including its in-extension page-table
+construction. Its Python page packing and FA4's input packing and mask creation are outside
+the attention-only timings.
+
+With `--core`, finite outputs and successful prompt, sibling and padding isolation checks
+enable the 352-example SmolLM2 comparison. Numerical differences from FA3 are recorded and
+give the comparison a failing parity status. The evaluator still measures their scoring impact. It audits
+scored logits, token and option NLLs, winner flips, per-task scores, and the number of questions
+actually dispatched to FA4. Warm full-evaluator timings include layout and mask construction.
+Inspect `report.json` even on a failed parity check. Use the existing native-checkpoint replay
+handoff for the separate 1.17B checkpoint. For that replay the caller must supply each layer's
+actual window and the already-cropped identical prompt spans.
+
 ## Full comparison
 
 After `preflight.passed` is true, run the same command without `--preflight-only` and use a separate output directory. Fetch `refs/pull/61/head` for the full comparison. The full run repeats preflight before it audits and times the evaluation.

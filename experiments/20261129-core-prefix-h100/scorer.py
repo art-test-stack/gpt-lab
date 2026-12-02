@@ -91,7 +91,7 @@ def attention(model, kernel, prompt_table, answer_table, width, observe=None):
             observe(f"{module.layer_idx}.attention", out.reshape(1, out.size(0), -1))
         return out.unsqueeze(0), None
 
-    name = "gptlab_core_shared_fa2"
+    name = getattr(kernel, "attention_name", "gptlab_core_shared_fa2")
     AttentionInterface.register(name, shared)
     old = model.config._attn_implementation
     try:
