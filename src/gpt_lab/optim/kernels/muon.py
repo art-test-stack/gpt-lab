@@ -139,8 +139,8 @@ def muon_step_fused(
     ns_steps: int,                  # 5 - number of Newton-Schulz/Polar Express iterations
     red_dim: int,                   # -1 or -2 - reduction dimension for variance
     compute_dtype: torch.dtype,     # torch.float16, torch.bfloat16, or torch.float32
-    *, paired_heads: int = 0,
-) -> None:
+    *, paired_heads: int = 0, qk_polar=paired_polar_express, return_directions: bool = False,
+) -> tuple[Tensor, Tensor, Tensor] | None:
     """
     Fused Muon step: momentum -> polar_express -> variance_reduction -> cautious_update
     All in one compiled graph to eliminate Python overhead between ops.
@@ -153,7 +153,7 @@ def muon_step_fused(
     g = stacked_grads.lerp_(momentum_buffer, momentum)
 
     if paired_heads:
-        qk = paired_polar_express(g[..., :paired_heads, :, :], ns_steps, compute_dtype)
+        qk = qk_polar(g[..., :paired_heads, :, :], ns_steps, compute_dtype)
         g = g[..., paired_heads:, :, :]
 
     X = _real_polar_express(g, ns_steps, compute_dtype)
@@ -178,4 +178,8 @@ def muon_step_fused(
     lr = lr_t.to(g.dtype)
     wd = wd_t.to(g.dtype)
     mask = (g * stacked_params) >= 0
-    stacked_params.sub_(lr * g + lr * wd * stacked_params * mask)
+    update = lr * g
+    decay = lr * wd * stacked_params * mask
+    stacked_params.sub_(update + decay)
+    if return_directions:
+        return X, update, decay
