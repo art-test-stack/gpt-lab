@@ -26,23 +26,31 @@ PYTHONPATH=src uv run --locked --extra gpu --group dev \
 
 The FA3 prototype uses the same Hopper tile sizes and logical row widths as eager stock FA3. Complete prompt K/V tiles are shared, and each answer gets its own copy of the tile that straddles the prompt and answer. The native model accepts `model(input_ids, labels, shared_prefix_kv=(prompt_length, extension))` on ordinary padded choice rows. Its attention layers share complete prompt K/V pages and keep each row's queries, partial page, and answer private. The preflight calls the same package function on frozen Q/K/V. It checks the actual CUDA symbols, bitwise attention parity at tight width and 1,024, sibling isolation, padding, and the 511-token sliding-window fixture.
 
-Use the same H100 environment and CORE cache as above. The FA3 preflight builds against pinned Hopper and CUTLASS sources and writes its results to `report.json`.
+Build and publish the FA3 extension once from a checkout with CPython 3.12, PyTorch 2.11.0+cu128, Ninja and CUDA 12.8. The build targets Hopper SM90a, BF16 and head dimension 64. Set `KERNEL_REPO` to the destination Hugging Face kernel repository (`owner/name`).
+
+```bash
+PYTHONPATH=src python -m gpt_lab.model.kernels.package_fa3 --output /tmp/fa3-hub
+kernel-builder upload /tmp/fa3-hub --repo-id "${KERNEL_REPO:?set owner/name}"
+```
+
+On Nebius, set `KERNEL_REVISION` to the 40-character Hub commit containing that build. This preflight loads the binary through `kernels` and uses the CORE cache above.
 
 ```bash
 git fetch origin refs/pull/62/head && \
 PYTHONPATH=src uv run --locked --extra gpu --group dev \
   python experiments/20261129-core-prefix-h100/fa3_preflight.py \
   --device cuda:0 --cache "${CORE_CACHE:?set the cache path}" \
-  --output .tmp/codex/core-fa3-preflight
+  --output .tmp/codex/core-fa3-preflight \
+  --kernel-repo "${KERNEL_REPO:?set owner/name}@${KERNEL_REVISION:?set the Hub commit SHA}"
 ```
 
-This preflight leaves prompt-once execution through the full model for a later step. CUDA build and parity validation are pending.
+The FA3 preflight measures attention on frozen Q/K/V. The native model computes queries for every answer row. Its end-to-end H100 parity and timing remain unmeasured.
 
 ## Masked FA4 comparison on the same H100
 
 Use the same stock FA3 revision, BF16 checkpoint, tokenizer and CORE cache as above. Stage
 a compatible `flash-attn-4` (`flash_attn.cute`) in the local benchmark environment before
-provisioning. The FA4 arm forces FlexAttention's `FLASH` backend. It runs independently of the
+provisioning. The FA4 arm calls [the package implementation](../../src/gpt_lab/model/flash_attn.py), which selects FlexAttention's `FLASH` backend. It runs independently of the
 paged FA3 extension build. Save each arm in a separate output directory.
 
 ```bash
@@ -77,4 +85,4 @@ The `correctness` section checks the actual slice of 22 tasks with 16 examples e
 
 The one-token and multi-token timing breakdown uses a separate pass that synchronizes after each selected question and excludes task loading and aggregation. The all-task speedup uses complete evaluations.
 
-The prototype stays opt-in. CUDA compilation, hardware parity, and timing are pending the first sm90 run.
+The FA2 comparison still builds its own extension. H100 parity and timing are pending for all arms.
