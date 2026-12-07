@@ -8,15 +8,6 @@ The extension checks for sm90, PyTorch 2.11.0 with CUDA 12.8, and the matching d
 
 The two-span addressing follows the same idea as tiled KV-cache addressing in FA3. FA4's Hopper implementation also keeps masking and loads inside the attention tile. The reference runs unmodified master with default PyTorch SDPA dispatch. The report records the stock kernel family for #6 and includes forced FlashAttention diagnostics. [Pinned FlashAttention build](https://github.com/pytorch/pytorch/tree/v2.11.0/third_party/flash-attention) · [FA3 Hopper mainloop](https://github.com/Dao-AILab/flash-attention/blob/main/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp) · [FA4 kernel source](https://github.com/Dao-AILab/flash-attention/blob/main/flash_attn/cute/flash_fwd.py)
 
-## Scoring through GPT-Lab
-
-The FA2 and masked FA4 full-model candidates call `evaluate_core(..., shared_prefix_scorer=scorer)`.
-After tokenization and context cropping, CORE packs eligible multiple-choice rows into one prompt followed by each answer. Logical positions restart at the end of the prompt for every answer. The scorer uses branch-isolated attention and returns one mean token NLL per choice. CORE selects the first minimum. Schema and language-modeling tasks, incompatible cropped rows, and declined layouts use the usual forward.
-
-The experiment supplies the attention backend and SmolLM2 model adapter. The paged FA3 preflight uses frozen Q/K/V and retains separate query rows. Native GPT-Lab checkpoint support and H100 parity and timings for the integrated path remain open.
-
-[CORE evaluator](../../src/gpt_lab/evaluate/core.py) · [Packing and token scoring](../../src/gpt_lab/evaluate/shared_prefix.py)
-
 ## Preflight on an attached H100
 
 From this checkout, set `CORE_CACHE` to the directory containing `data/core/eval_bundle/core.yaml`. The pinned model and source dependencies are cached there. The build uses Ninja and CUDA 12.8. Set `CUDA_HOME` if the toolkit is outside the standard path.
