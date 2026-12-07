@@ -28,7 +28,8 @@ class MuonStrategy(OptimizerStrategy):
         return group["lr"] * max(1.0, shape[-2] / shape[-1]) ** 0.5
 
     def _kernel_kwargs(self, group: dict) -> dict:
-        return {}
+        pairing = group.get("qkv_pairing")
+        return {"paired_heads": pairing[1]} if pairing and pairing[0] == "rope" else {}
     
     def _update(self, group: dict, grads: torch.Tensor, weights: torch.Tensor, state_size: int) -> None:
         state = self.opt.state[group["params"][0]]
@@ -70,7 +71,7 @@ class MuonStrategy(OptimizerStrategy):
         if group["opt"] == "muon" and weights.device.type == "cpu" and not weights.is_contiguous():
             # shortcut: PyTorch 2.11 CPU fusion fails on strided Muon views; remove when Inductor supports them.
             step_kernel = step_kernel.__wrapped__
-        step_kernel(
+        return step_kernel(
             grads, weights, momentum,
             state[variance_key][:len(weights)], self.opt.scalars.muon_momentum_t,
             self.opt.scalars.muon_lr_t, self.opt.scalars.muon_wd_t,

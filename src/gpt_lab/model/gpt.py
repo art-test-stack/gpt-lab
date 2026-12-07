@@ -372,6 +372,11 @@ class DenseTransformer(BaseTransformer):
             group_options = dict(transformer_opts)
             if splits:
                 group_options["qkv_split_sizes"] = splits
+                if qkv_mode == "rope":
+                    if self.config.positional_encoding != "rope" or self.config.d_head % 2:
+                        raise ValueError("RoPE-paired Muon requires rotary encoding and an even head dimension")
+                    qk_heads = self.config.n_heads + self.config.n_kv_heads
+                    group_options["qkv_pairing"] = ("rope", qk_heads, tuple(range(self.config.d_head)))
             param_groups.append(dict(
                 name=f"qkv.{shape}" if splits else f"block.{shape}",
                 params=group_params, **group_options,

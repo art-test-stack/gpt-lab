@@ -111,7 +111,14 @@ class OptimizerFactory(torch.optim.Optimizer):
     
     def load_state_dict(self, state_dict: dict) -> None:
         """Load optimizer state dict."""
+        def pairing(group):
+            tag = group.get("qkv_pairing")
+            # Early real per-head checkpoints omitted the study arm name.
+            return None if tag and tag[0] == "real" else tag
+
         for current, saved in zip(self.param_groups, state_dict["param_groups"]):
+            if pairing(current) != pairing(saved):
+                raise ValueError("Cannot resume with a different Muon Q/K pairing")
             if tuple(current.get("qkv_split_sizes", ())) != tuple(saved.get("qkv_split_sizes", ())):
                 raise ValueError("Cannot resume with a different Muon QKV split layout")
         if self.communication is not None:

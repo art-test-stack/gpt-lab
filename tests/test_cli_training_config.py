@@ -126,6 +126,84 @@ def test_qkv_optimizer_profile_keeps_one_projection_per_layer(tmp_path, monkeypa
     assert profile.group_configs()["transformer"]["muon_qkv"] == mode
 
 
+def test_rope_qkv_update_and_resume(tmp_path):
+    from gpt_lab.optim.kernels.muon import polar_express_coeffs
+    from gpt_lab.utils.tensor_io import load_tensor_state, save_tensor_state
+
+    def build(mode):
+        path = tmp_path / "optimizer.yaml"
+        path.write_text(f"transformer:\n  muon_qkv: {mode}\n")
+        config = TrainerConfig(optim_config=OptimizerConfig.from_file(path),
+                               comp_info=ComputeContext(device=torch.device("cpu"), compute_dtype=torch.float32))
+        model = build_meta_model(TransformerConfig(
+            vocab_size=128, max_context=4, d_model=16, n_heads=4, n_kv_heads=2, d_head=4,
+            d_ffn=32, n_layers=1, window_pattern="L", attn_impl="sdpa",
+        )).to_empty(device="cpu")
+        model.init_weights()
+        return model, model.build_optimizer(config)
+
+    def step(model, optimizer, seed):
+        gen = torch.Generator().manual_seed(seed)
+        for p in model.parameters():
+            p.grad = torch.randn(p.shape, generator=gen)
+        optimizer.step()
+
+    real, baseline = build("head")
+    model, optimizer = build("rope")
+    real.load_state_dict(model.state_dict())
+    weight = model.blocks[0].attention.qkv_proj.weight
+    before = weight.detach().clone().reshape(8, 4, 16)
+    group = next(group for group in optimizer.param_groups if "qkv_pairing" in group)
+    assert group["params"] == [weight]
+    assert group["qkv_pairing"] == ("rope", 6, (0, 1, 2, 3))
+
+    with torch.compiler.set_stance("force_eager"):
+        step(real, baseline, 53)
+        step(model, optimizer, 53)
+        # Native complex arithmetic independently computes the first six head updates.
+        grad = weight.grad.reshape_as(before)[:6].double()
+        proposal = grad * (1 - group["momentum"] ** 2)
+        z = torch.complex(proposal[:, 0::2], proposal[:, 1::2])
+        z /= 1.01 * z.norm(dim=(-2, -1), keepdim=True) + 1e-6
+        for a, b, c in polar_express_coeffs:
+            gram = z @ z.mH
+            z = a * z + (b * gram + c * (gram @ gram)) @ z
+        raw = torch.stack((z.real, z.imag), dim=2).reshape_as(grad)
+        variance = (1 - group["beta"]) * raw.square().mean(dim=-2, keepdim=True)
+        update = raw * variance.clamp_min(1e-10).rsqrt()
+        update *= raw.norm(dim=(-2, -1), keepdim=True) / update.norm(dim=(-2, -1), keepdim=True)
+        decay = group["weight_decay"] * before[:6] * (before[:6] * update >= 0)
+        expected = group["lr"] * (update + decay)
+        delta = before - weight.detach().reshape_as(before)
+        torch.testing.assert_close(delta[:6], expected.float(), atol=2e-6, rtol=2e-4)
+
+        for p, ref in zip(model.parameters(), real.parameters(), strict=True):
+            if p is weight:
+                assert delta[6:].norm() > 0
+                torch.testing.assert_close(p[24:], ref[24:], atol=0, rtol=0)
+            else:
+                torch.testing.assert_close(p, ref, atol=0, rtol=0)
+
+        path = tmp_path / "checkpoint.safetensors"
+        save_tensor_state({"model": model.state_dict(), "optimizer": optimizer.state_dict()}, path)
+        saved = load_tensor_state(path)
+        with pytest.raises(ValueError, match="different Muon Q/K pairing"):
+            baseline.load_state_dict(saved["optimizer"])
+        real_state = baseline.state_dict()
+        real_group = next(g for g in real_state["param_groups"] if g.get("qkv_split_sizes"))
+        real_group["qkv_pairing"] = ("real", 6, ())  # Historical study checkpoint.
+        baseline.load_state_dict(real_state)
+        with pytest.raises(ValueError, match="different Muon Q/K pairing"):
+            optimizer.load_state_dict(real_state)
+        resumed, restored = build("rope")
+        resumed.load_state_dict(saved["model"])
+        restored.load_state_dict(saved["optimizer"])
+        step(model, optimizer, 54)
+        step(resumed, restored, 54)
+        torch.testing.assert_close(resumed.state_dict(), model.state_dict(), atol=0, rtol=0)
+        torch.testing.assert_close(restored.state_dict()["state"], optimizer.state_dict()["state"], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize('contents', [
     'batch_size: 64',
     'transformer:\n  n_steps: 8',
@@ -135,6 +213,7 @@ def test_qkv_optimizer_profile_keeps_one_projection_per_layer(tmp_path, monkeypa
     'head:\n  opt: unknown',
     'head:\n  muon_qkv: head',
     'transformer:\n  muon_qkv: fused',
+    'transformer:\n  opt: normuon\n  muon_qkv: rope',
 ])
 def test_optimizer_file_rejects_conflicting_or_invalid_parameters(tmp_path, contents):
     path = tmp_path / 'invalid.yaml'
