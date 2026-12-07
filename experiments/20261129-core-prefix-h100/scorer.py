@@ -1,6 +1,5 @@
 """Flat CORE inputs and the full-forward shared FA2 experiment."""
 from contextlib import contextmanager
-from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,36 +9,11 @@ import torch.nn.functional as F
 from backend import stock_splits
 
 
-@dataclass
-class Layout:
-    tokens: list
-    positions: list
-    prompt_table: list
-    answer_table: list
-    predictors: list
-    targets: list
-    stock_width: int
-
-
 def layout(prepared):
-    rows, starts, ends = prepared
-    if len(rows) < 2 or starts[0] < 1:
-        return None
-    p = starts[0]
-    prompt = rows[0][:p]
-    if any(s != p or e <= s or e != len(row) or row[:p] != prompt
-           for row, s, e in zip(rows, starts, ends)):
-        return None
-    tokens, positions = list(prompt), list(range(p))
-    table, predictors, targets = [], [], []
-    for i, row in enumerate(rows):
-        start, tail = len(tokens), row[p:]
-        table.append((0, i, start, len(tail)))
-        predictors.append([p - 1, *range(start, start + len(tail) - 1)])
-        targets.append(tail)
-        tokens.extend(tail)
-        positions.extend(range(p, p + len(tail)))
-    return Layout(tokens, positions, [(0, p)], table, predictors, targets, max(map(len, rows)))
+    # Import after the entry point selects GPTLAB_CACHE_DIR.
+    from gpt_lab.evaluate.shared_prefix import shared_prefix_layout
+
+    return shared_prefix_layout(*prepared)
 
 
 class Model(torch.nn.Module):
@@ -124,21 +98,23 @@ def score(plan, model, kernel, device, pad, width=None, observe=None):
     positions = torch.tensor([plan.positions + [0] * (width - len(plan.positions))], device=device)
     table = torch.tensor(plan.answer_table, dtype=torch.int32, device=device)
     prompts = torch.tensor(plan.prompt_table, dtype=torch.int32, device=device)
-    src = torch.tensor([i for row in plan.predictors for i in row], device=device)
-    targets = torch.tensor([y for row in plan.targets for y in row], device=device)
+    from gpt_lab.evaluate.shared_prefix import score_shared_prefix_logits
+
     with attention(model, kernel, prompts, table, plan.stock_width, observe):
-        logits = model.forward_logits(ids, position_ids=positions)[0].index_select(0, src)
-    lengths = [len(row) for row in plan.targets]
-    losses = model.loss_from_logits(logits, targets).split(lengths)
-    means = torch.stack([row.mean() for row in losses])
+        logits = model.forward_logits(ids, position_ids=positions)[0]
+    scored_logits, losses, means = score_shared_prefix_logits(plan, logits, model.loss_from_logits)
     winner = means.masked_fill(means.isnan(), torch.inf).argmin().masked_fill(means[0].isnan(), 0)
-    return logits.split(lengths), losses, means, winner
+    return scored_logits, losses, means, winner
 
 
 def stock_score(prepared, model, core, device, pad):
     rows, starts, ends = prepared
     ids = core.stack_sequences(rows, pad).to(device)
     out = model(ids, ids.roll(-1, dims=1), reduction="none")
+    return stock_output(ids, out, starts, ends)
+
+
+def stock_output(ids, out, starts, ends):
     loss = out.loss.view_as(ids)
     spans = [slice(a - 1, b - 1) for a, b in zip(starts, ends)]
     logits = [out.logits[i, span] for i, span in enumerate(spans)]

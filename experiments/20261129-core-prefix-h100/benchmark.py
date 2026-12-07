@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from backend import CUTLASS, FA2, build
-from scorer import Model, Tokenizer, fallback_reason, layout, score, stock_score
+from scorer import Model, Tokenizer, fallback_reason, layout, score, stock_output, stock_score
 
 
 MASTER = "ff96e2cd4db79ffc61cadaca5af5ca9d2fdddb06"
@@ -384,90 +384,134 @@ def fixtures_passed(fixtures):
 
 
 def candidate_evaluation(stock, prefix, model, tokenizer, device, kernel, *, audit=False, prepare_kernel=None):
+    from gpt_lab.evaluate import core
+
+    pad = tokenizer.get_bos_token_id()
+
+    def option_nlls(plan, *, records=None):
+        if prepare_kernel is None:
+            selected = kernel
+            reason = fallback_reason(plan, model, device, kernel)
+        else:
+            selected = prepare_kernel(plan, device)
+            reason = None
+        result = score(plan, model, selected, device, pad) if reason is None else None
+        if records is not None:
+            records.append((plan, selected, reason, result))
+        return None if result is None else result[2].tolist()
+
+    def run():
+        return core.evaluate_core(model, tokenizer, device, max_per_task=EXAMPLES_PER_TASK,
+                                  shared_prefix_scorer=option_nlls)
+
+    if not audit:
+        return {"scores": run()}
+
     counts = Counter()
     cohorts = {}
     changes, stock_runs = [], []
-    fallback = stock.evaluate_example
-    pad = tokenizer.get_bos_token_id()
+    evaluate = core.evaluate_example
 
-    def example(i, model, tokenizer, data, device, meta):
+    def audit_example(i, model, tokenizer, data, device, meta, *, shared_prefix_scorer):
         multiple_choice = meta["task_type"] == "multiple_choice"
-        if not multiple_choice:
-            counts["stock_other_task"] += 1
-            if not audit:
-                return fallback(i, model, tokenizer, data, device, meta)
         prepared = prefix.prepare_example(i, tokenizer, data, meta, model.max_seq_len)
-        plan = layout(prepared) if multiple_choice else None
-        selected = kernel
-        if prepare_kernel is not None and plan is not None:
-            selected = prepare_kernel(plan, device)
-            reason = None
+        rows, starts, ends = prepared
+        expected_plan = layout(prepared) if multiple_choice else None
+        kind = "one_token" if all(b - a == 1 for a, b in zip(starts, ends)) else "multi_token"
+        records, fallback_outputs = [], []
+
+        def capture_fallback(module, args, output):
+            input_ids = args[0]
+            expected_ids = stock.stack_sequences(rows, pad).to(device)
+            if not torch.equal(input_ids, expected_ids):
+                raise RuntimeError("Integrated fallback input differs from the frozen cropped rows")
+            fallback_outputs.append(stock_output(input_ids, output, starts, ends))
+
+        with model.register_forward_hook(capture_fallback):
+            correct = evaluate(i, model, tokenizer, data, device, meta,
+                               shared_prefix_scorer=partial(shared_prefix_scorer, records=records))
+
+        if len(records) != int(expected_plan is not None):
+            raise RuntimeError("Integrated scorer dispatch differs from the frozen row eligibility")
+        if records:
+            plan, selected, reason, result = records[0]
+            if plan != expected_plan:
+                raise RuntimeError("Integrated shared-prefix layout differs from the frozen cropped rows")
         else:
-            reason = fallback_reason(plan, model, device, kernel) if multiple_choice else "other_task"
-        kind = "one_token" if all(b - a == 1 for a, b in zip(*prepared[1:])) else "multi_token"
+            reason = "unaligned_or_empty_choices" if multiple_choice else "other_task"
+            result = None
+        if len(fallback_outputs) != int(result is None):
+            raise RuntimeError("Unexpected number of integrated stock forwards")
+        comparison = fallback_outputs[0] if result is None else result
+
         if multiple_choice:
-            if audit:
-                cohorts.setdefault(kind, []).append((meta["dataset_uri"], i))
+            cohorts.setdefault(kind, []).append((meta["dataset_uri"], i))
             counts[f"questions_{kind}"] += 1
             if reason:
                 counts[f"stock_{reason}"] += 1
                 counts[f"fallback_{kind}"] += 1
             else:
                 counts[f"kernel_{kind}"] += 1
-        result = None if reason else score(plan, model, selected, device, pad)
-        if audit:
-            counts["examples_checked"] += 1
-            ref = stock_score(prepared, model, stock, device, pad)
-            again = stock_score(prepared, model, stock, device, pad)
-            repeat = differences(ref, again)
-            if any(repeat[k] for k in BIT_CHECKS):
-                stock_runs.append({"dataset": meta["dataset_uri"], "index": i, **repeat})
-            comparison = again if result is None else result
-            diff = differences(ref, comparison)
-            for key in BIT_CHECKS:
-                counts[key] += diff[key]
-            if multiple_choice:
-                counts[f"{kind}_nll_mismatches"] += diff["answer_nlls"]
-                counts[f"{kind}_winner_flips"] += diff["winner_flip"]
-            if any(diff[k] for k in BIT_CHECKS):
-                entry = {"dataset": meta["dataset_uri"], "index": i, "kind": kind, **diff}
-                if result is not None and not any("first_difference" in change for change in changes):
-                    option = next(j for j in range(len(ref[0])) if bitwise(ref[0][j], comparison[0][j]).any() or
-                                  bitwise(ref[1][j], comparison[1][j]).any() or bitwise(ref[2][j], comparison[2][j]).any())
-                    entry["first_difference"] = trace_operation(stock, model, prepared, plan, selected, option,
-                                                               device, pad, len(plan.tokens))
-                changes.append(entry)
-        if result is None:
-            return fallback(i, model, tokenizer, data, device, meta)
-        return bool(result[3].item() == data[i]["gold"])
+        else:
+            counts["stock_other_task"] += 1
 
-    with patch.object(stock, "evaluate_example", example):
-        scores = stock.evaluate_core(model, tokenizer, device, max_per_task=EXAMPLES_PER_TASK)
+        if meta["task_type"] == "language_modeling":
+            targets = torch.tensor(rows[0][starts[0]:ends[0]], device=device)
+            scored_correct = torch.equal(comparison[0][0].argmax(dim=-1), targets)
+        else:
+            scored_correct = comparison[3].item() == data[i]["gold"]
+        if correct != scored_correct:
+            raise RuntimeError("Integrated answer differs from the audited model output")
+
+        counts["examples_checked"] += 1
+        ref = stock_score(prepared, model, stock, device, pad)
+        again = stock_score(prepared, model, stock, device, pad)
+        repeat = differences(ref, again)
+        if any(repeat[k] for k in BIT_CHECKS):
+            stock_runs.append({"dataset": meta["dataset_uri"], "index": i, **repeat})
+        diff = differences(ref, comparison)
+        for key in BIT_CHECKS:
+            counts[key] += diff[key]
+        if multiple_choice:
+            counts[f"{kind}_nll_mismatches"] += diff["answer_nlls"]
+            counts[f"{kind}_winner_flips"] += diff["winner_flip"]
+        if any(diff[k] for k in BIT_CHECKS):
+            entry = {"dataset": meta["dataset_uri"], "index": i, "kind": kind, **diff}
+            if result is not None and not any("first_difference" in change for change in changes):
+                option = next(j for j in range(len(ref[0])) if bitwise(ref[0][j], result[0][j]).any() or
+                              bitwise(ref[1][j], result[1][j]).any() or bitwise(ref[2][j], result[2][j]).any())
+                entry["first_difference"] = trace_operation(stock, model, prepared, plan, selected, option,
+                                                           device, pad, len(plan.tokens))
+            changes.append(entry)
+        return correct
+
+    with patch.object(core, "evaluate_example", audit_example):
+        scores = run()
     return {"counts": dict(counts), "changed": changes, "stock_repeat_changes": stock_runs,
             "cohorts": cohorts, "scores": scores}
 
 
-def cohort_timing(stock, run, device, questions):
+def cohort_timing(core, run, device, questions):
     ids = set(map(tuple, questions))
-    evaluate_task = stock.evaluate_task
+    evaluate_task = core.evaluate_task
     seconds = []
 
     def task(*args, **kwargs):
-        evaluate = stock.evaluate_example
+        evaluate = core.evaluate_example
 
-        def example(i, model, tokenizer, data, device, meta):
+        def example(i, model, tokenizer, data, device, meta, **kwargs):
             if (meta["dataset_uri"], i) not in ids:
                 return False
             start = perf_counter()
-            result = evaluate(i, model, tokenizer, data, device, meta)
+            result = evaluate(i, model, tokenizer, data, device, meta, **kwargs)
             torch.cuda.synchronize(device)
             seconds.append(perf_counter() - start)
             return result
 
-        with patch.object(stock, "evaluate_example", example):
+        with patch.object(core, "evaluate_example", example):
             return evaluate_task(*args, **kwargs)
 
-    with patch.object(stock, "evaluate_task", task):
+    with patch.object(core, "evaluate_task", task):
         run()
         seconds.clear()
         for _ in range(3):
@@ -579,6 +623,10 @@ def main():
         checks = report["correctness"] = correctness(stock_run(), audit["scores"], audit)
         checks["fixtures_passed"] = fixtures_passed(fixture_report)
         checks["passed"] &= checks["fixtures_passed"]
+        if args.kernel:
+            checks["candidate_dispatches"] = sum(audit["counts"].get("kernel_" + kind, 0)
+                                                for kind in ("one_token", "multi_token"))
+            checks["passed"] &= checks["candidate_dispatches"] > 0
         write(path, report)
         if not checks["slice_ok"]:
             raise SystemExit(f"Expected {TASKS} CORE tasks of {EXAMPLES_PER_TASK} examples each. See {path}")
@@ -608,8 +656,11 @@ def main():
             write(path, report)
         performance["candidate_faster"] = performance["runs"]["candidate"]["speedup_vs_stock"] > 1
         performance["multiple_choice_cohorts"] = {}
+        from gpt_lab.evaluate import core as integrated_core
+
         for kind, ids in audit["cohorts"].items():
-            cohort = {name: cohort_timing(stock, arms[name], device, ids) for name in ("stock", "candidate")}
+            cohort = {name: cohort_timing(module, arms[name], device, ids)
+                      for name, module in (("stock", stock), ("candidate", integrated_core))}
             cohort["speedup_vs_stock"] = cohort["stock"]["median_seconds"] / cohort["candidate"]["median_seconds"]
             performance["multiple_choice_cohorts"][kind] = cohort
             write(path, report)
