@@ -480,6 +480,48 @@ def test_public_availability_flag_initializes_on_first_read(monkeypatch, caplog,
         assert "FlashAttention 3 backend initialization failed" in caplog.records[0].message
 
 
+@torch.no_grad()
+def test_shared_prefix_kv_matches_native_attention_and_isolates_choices():
+    from gpt_lab.model.flash_attn import _sdpa_func
+    from gpt_lab.model.gpt import DenseTransformer
+    from gpt_lab.utils.schemas import TransformerConfig
+
+    torch.manual_seed(63)
+    prefix = 130
+    config = TransformerConfig(vocab_size=64, max_context=136, d_model=128, d_ffn=192,
+                               n_heads=2, n_kv_heads=1, d_head=64, n_layers=2,
+                               attn_impl="sdpa", window_pattern="SL", window_size=3)
+    model = DenseTransformer(config).cpu().eval()
+    model.init_weights()
+    for block in model.blocks:
+        torch.nn.init.normal_(block.attention.o_proj.weight, std=0.1)
+
+    windows = []
+
+    def forward(q, k_pages, v_pages, shared_tiles, scale, window):
+        windows.append(window)
+        assert shared_tiles == 1
+        # Each row uses page 0 for the prompt and a private page for its remaining tokens.
+        pages = torch.tensor([[0, 1], [0, 2]])
+        keys, values = (packed[pages].flatten(1, 2)[:, :q.size(1)] for packed in (k_pages, v_pages))
+        return _sdpa_func(q, keys, values, softmax_scale=scale, causal=True, window_size=(window, 0))
+
+    ids = torch.randint(config.vocab_size, (2, 136))
+    ids[1, :prefix] = ids[0, :prefix]
+    options = dict(shared_prefix_kv=(prefix, SimpleNamespace(forward=forward)))
+    stock = model(ids, ids, reduction="none")
+    shared = model(ids, ids, reduction="none", **options)
+    torch.testing.assert_close(shared.logits, stock.logits)
+    torch.testing.assert_close(shared.loss, stock.loss)
+    assert windows == [3, -1]
+
+    ids[0, prefix] = (ids[0, prefix] + 1) % config.vocab_size
+    changed = model(ids, ids, reduction="none", **options)
+    assert torch.equal(changed.logits[1], shared.logits[1])
+    assert torch.equal(changed.logits[0, :prefix], shared.logits[0, :prefix])
+    assert not torch.equal(changed.logits[0, prefix:], shared.logits[0, prefix:])
+
+
 @pytest.mark.parametrize("backend", ["torch", "raw"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @torch.no_grad()

@@ -84,6 +84,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "gpt_lab.optim" = ["*.yaml"]
+"gpt_lab.model.kernels" = ["*.cu", "*.cuh"]
 
 [tool.uv]
 managed = true

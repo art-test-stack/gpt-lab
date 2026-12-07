@@ -390,10 +390,12 @@ class DenseTransformer(BaseTransformer):
             return_attentions: bool = False,
             return_hidden_states: bool = False,
             reduction: str = "mean",
+            *, shared_prefix_kv=None,
         ) -> ModelOutput:
+        """For shared-K/V evaluation, pass (common prompt length, loaded FA3 extension)."""
         return self._forward(
             input_ids, labels, attn_mask, past_key_values,
-            return_attentions, return_hidden_states, reduction,
+            return_attentions, return_hidden_states, reduction, shared_prefix_kv=shared_prefix_kv,
         )
 
     def training_loss(self, input_ids: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
@@ -412,6 +414,7 @@ class DenseTransformer(BaseTransformer):
             return_hidden_states: bool = False,
             reduction: str = "mean",
             loss_only: bool = False,
+            shared_prefix_kv=None,
         ) -> ModelOutput | torch.Tensor:
         assert (past_key_values is None) or (not self.training), "KV cache can not be used during training."
         # assert input_ids.shape[-1] <= self.config.max_context, f"Input sequence length {input_ids.shape[-1]} exceeds max context {self.config.max_context}"
@@ -427,6 +430,16 @@ class DenseTransformer(BaseTransformer):
             input_ids = input_ids.unsqueeze(0)
 
         B, T = input_ids.size()
+        if shared_prefix_kv is not None:
+            # Full causal choice rows keep their ordinary RoPE positions and score spans.
+            prefix_length, _ = shared_prefix_kv
+            if self.training or past_key_values is not None or attn_mask is not None or return_attentions:
+                raise ValueError("Shared K/V requires an uncached causal evaluation forward")
+            if B < 2 or not 0 < prefix_length < T:
+                raise ValueError("Expected at least two choices with a prompt followed by answer tokens")
+            prefix = input_ids[:, :prefix_length]
+            if not torch.equal(prefix, prefix[:1].expand_as(prefix)):
+                raise ValueError("Choice rows must have identical prompt tokens")
         T0 = 0
         if past_key_values is not None:
             if hasattr(past_key_values, "cur_pos"):
@@ -465,7 +478,8 @@ class DenseTransformer(BaseTransformer):
             if str(i) in self.value_embeds:
                 ve = self.value_embeds[str(i)](input_ids).to(x.dtype)
             x, attn = layer(x, value_embeds=ve, rope_cache=rope_cache, window_size=self.window_sizes[i],
-                            kv_cache=past_key_values, attn_mask=attn_mask, return_attn_weights=return_attn)
+                            kv_cache=past_key_values, attn_mask=attn_mask, return_attn_weights=return_attn,
+                            shared_prefix_kv=shared_prefix_kv)
             if return_attn:
                 attentions.append(attn)
             if return_hidden_states:
