@@ -1,5 +1,7 @@
 from gpt_lab.utils.schemas import TransformerConfig
-from gpt_lab.model.flash_attn import scaled_dot_product_attention, load_flash_attn
+from gpt_lab.model.flash_attn import (
+    flash_attention_3_with_multiple_cached_answers, load_flash_attn, scaled_dot_product_attention,
+)
 from gpt_lab.model.utils import apply_rope, has_ve
 from gpt_lab.utils.types import NormalizationTypes
 from gpt_lab.utils.default import DEVICE
@@ -194,7 +196,7 @@ class CausalSelfAttention(Module):
         return q, k, v
 
     def forward(self, x: torch.Tensor, value_embeds=None, rope_cache=None,  window_size=None, 
-                kv_cache=None, attn_mask=None, return_attn_weights: bool = False
+                kv_cache=None, attn_mask=None, return_attn_weights: bool = False, shared_prefix_kv=None
         ) -> Tuple[torch.Tensor, torch.Tensor | None]:
         B, Tq, E = x.size()
         if not self.flash_attn.supports_attn_weights and (return_attn_weights or attn_mask is not None):
@@ -238,6 +240,10 @@ class CausalSelfAttention(Module):
                 causal=True,
                 window_size=window_size if window_size is not None else (-1, -1),
             )
+
+        elif shared_prefix_kv is not None:
+            prefix_length, kernel = shared_prefix_kv
+            x = flash_attention_3_with_multiple_cached_answers(q, k, v, prefix_length, kernel, window_size)
 
         # Kernel choice is independent of the packed projection.
         else:
@@ -339,7 +345,7 @@ class DecoderLayer(Module):
 
         self.norm = build_norm(config.normalization, eps=1e-8, torch_impl=True)
 
-    def forward(self, x, value_embeds=None, kv_cache=None, rope_cache=None, attn_mask=None, window_size=None, return_attn_weights=False) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    def forward(self, x, value_embeds=None, kv_cache=None, rope_cache=None, attn_mask=None, window_size=None, return_attn_weights=False, shared_prefix_kv=None) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         
         if self.norm_before_attn:
             norm_x = self.norm(x)
@@ -347,7 +353,8 @@ class DecoderLayer(Module):
             norm_x = x
         h, attn_weights = self.attention(norm_x, 
             value_embeds=value_embeds, rope_cache=rope_cache, window_size=window_size, 
-            kv_cache=kv_cache, attn_mask=attn_mask, return_attn_weights=return_attn_weights)
+            kv_cache=kv_cache, attn_mask=attn_mask, return_attn_weights=return_attn_weights,
+            shared_prefix_kv=shared_prefix_kv)
         
         if self.training and self.dropout_rate > 0.0:
             h = F.dropout(h, p=self.dropout_rate, training=True)

@@ -269,6 +269,28 @@ def _fa3_func(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False,
     return _function(q, k, v, **kwargs)
 
 
+def flash_attention_3_with_multiple_cached_answers(q, k, v, prefix_length, kernel, window_size):
+    """Run causal FA3 on choice rows with one copy of each complete prompt K/V tile."""
+    tile = 128  # Page size of the Hopper extension.
+    width = q.size(1)
+    if not 0 <= prefix_length <= width:
+        raise ValueError("Shared prefix must fit within the choice rows")
+    # The kernel requires a private final page even for identical rows.
+    shared_tiles = min(prefix_length, width - 1) // tile
+    shared_end = shared_tiles * tile
+    pad = -width % tile
+
+    def pages(tensor):
+        shared = tensor[0, :shared_end].reshape(-1, tile, *tensor.shape[2:])
+        tails = F.pad(tensor[:, shared_end:], (0, 0, 0, 0, 0, pad))
+        private = tails.reshape(-1, tile, *tensor.shape[2:])
+        return torch.cat((shared, private)).contiguous()
+
+    q, k, v = _cast_qkv(q, k, v)
+    return kernel.forward(q.contiguous(), pages(k), pages(v), shared_tiles,
+                          q.size(-1) ** -0.5, window_size[0] if window_size else -1)
+
+
 def _fa3_qkvpacked_func(qkv, dropout_p=0.0, softmax_scale=None, causal=False,
                         window_size=(-1, -1), alibi_slopes=None, deterministic=False,
                         num_heads_q=None, *, _function):
