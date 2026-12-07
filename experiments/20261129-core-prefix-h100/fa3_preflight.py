@@ -150,23 +150,31 @@ def stock_q6(stock, prefix, model, tokenizer, cache, device):
 def probe(native, extension, qkv, prompt, lengths, window, device):
     import torch
     from benchmark import bitwise, kernels
+    from gpt_lab.model.flash_attn import flash_attention_3_with_multiple_cached_answers
 
     q, stock_k, stock_v = qkv
     width = q.size(1)
     spans = [(prompt + sum(lengths[:i]), n) for i, n in enumerate(lengths)]
     shared, indices = sources_for_tiles(prompt, spans, width)
     valid_tokens = prompt + sum(lengths)
-    reference, reference_profile = kernels(
-        lambda: native(*qkv, causal=True, window_size=(window, 0)), device)
+
+    def stock_run():
+        return native(*qkv, causal=True, window_size=(window, 0))
+
+    def package_run(keys=stock_k, values=stock_v):
+        return flash_attention_3_with_multiple_cached_answers(q, keys, values, prompt, extension, (window, 0))
+
+    reference, reference_profile = kernels(stock_run, device)
+    actual, package_profile = kernels(package_run, device)
+    if actual is None:
+        raise RuntimeError("Package declined the shared FA3 fixture")
+
     prefix_mismatches = sum(int(bitwise(t[0:1, :prompt].expand_as(t[:, :prompt]), t[:, :prompt]).sum())
                             for t in qkv)
 
-    def prepare_run(padded_width, padding, sibling=None):
+    def prepare_run(padded_width, padding):
         def compact(t):
             flat = torch.cat([t[0, :prompt], *(t[i, prompt:prompt + n] for i, n in enumerate(lengths))])
-            if sibling is not None:
-                pos = spans[sibling][0]
-                flat[pos] = flat[pos] + 1
             padded = torch.nn.functional.pad(flat, (0, 0, 0, 0, 0, padded_width - valid_tokens + 1), value=padding)
             mapping = torch.tensor([valid_tokens if i < 0 else i for i in indices], device=device)
             return padded.index_select(0, mapping).view(-1, TILE, t.size(2), t.size(3))
@@ -192,20 +200,28 @@ def probe(native, extension, qkv, prompt, lengths, window, device):
     tight, tight_profile = kernels(tight_run, device)
     wide, wide_profile = kernels(prepare_run(1024, 0), device)
     padded, _ = kernels(prepare_run(1024, 17), device)
-    mutated, _ = kernels(prepare_run(valid_tokens, 0, sibling=0), device)
+    changed_k, changed_v = stock_k.clone(), stock_v.clone()
+    changed_k[0, prompt] += 1
+    changed_v[0, prompt] += 1
+    mutated = package_run(changed_k, changed_v)
     stock_symbols = [s for s in reference_profile["symbols"] if "FlashAttnFwdSm90" in s]
     custom_symbols = [s for s in tight_profile["symbols"] if "SharedFlashAttnFwdSm90" in s]
     wide_symbols = [s for s in wide_profile["symbols"] if "SharedFlashAttnFwdSm90" in s]
-    assert len(stock_symbols) == len(custom_symbols) == len(wide_symbols) == 1
-    matched_schedule = (custom_symbols == wide_symbols and
+    package_symbols = [s for s in package_profile["symbols"] if "SharedFlashAttnFwdSm90" in s]
+    assert len(stock_symbols) == len(package_symbols) == len(custom_symbols) == len(wide_symbols) == 1
+    matched_schedule = (package_symbols == custom_symbols == wide_symbols and
                         custom_symbols[0].replace("SharedFlashAttnFwdSm90", "FlashAttnFwdSm90") == stock_symbols[0])
     return dict(prompt=prompt, lengths=lengths, stock_width=width, window=window, shared_tiles=shared,
-                warm=warmed(tight_run, device, events=True),
+                package=compare(reference, actual), package_symbols=package_symbols,
+                package_with_packing_wall=warmed(package_run, device, events=False),
+                stock_wall=warmed(stock_run, device, events=False),
+                warm=warmed(tight_run, device, events=True), warm_scope="prepacked CUDA dispatch",
+                padding_scope="source buffer before gathering fixed-shape K/V pages",
                 prefix_qkv_bit_mismatches=prefix_mismatches, matched_stock_schedule=matched_schedule,
                 stock_symbols=stock_symbols, custom_symbols=custom_symbols,
                 tight_width=valid_tokens, tight=compare(reference, tight), wide=compare(reference, wide),
-                changed_padding=compare(wide, padded), changed_sibling=compare(tight, mutated, unaffected_only=True),
-                mutation_changed_own_answer=not torch.equal(tight[0, prompt:prompt + lengths[0]],
+                changed_padding=compare(wide, padded), changed_sibling=compare(actual, mutated, unaffected_only=True),
+                mutation_changed_own_answer=not torch.equal(actual[0, prompt:prompt + lengths[0]],
                                                              mutated[0, prompt:prompt + lengths[0]]))
 
 
@@ -324,7 +340,7 @@ def main():
     else:
         failed = any(not item["matched_stock_schedule"] or not item["mutation_changed_own_answer"] or
                      item["prefix_qkv_bit_mismatches"] or
-                     any(item[k]["mismatches"] for k in ("tight", "wide", "changed_padding", "changed_sibling"))
+                     any(item[k]["mismatches"] for k in ("package", "tight", "wide", "changed_padding", "changed_sibling"))
                      for item in checks)
     report["status"] = "failed" if failed else "passed"
     save()

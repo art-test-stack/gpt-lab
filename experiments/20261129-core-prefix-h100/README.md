@@ -24,7 +24,7 @@ PYTHONPATH=src uv run --locked --extra gpu --group dev \
 
 ## Native FA3 attention preflight
 
-The FA3 prototype uses the same Hopper tile sizes and logical row widths as eager stock FA3. Complete prompt K/V tiles are shared, and each answer gets its own copy of the tile that straddles the prompt and answer. The preflight keeps stock query rows and exercises the K/V loader on frozen Q/K/V. It checks the actual CUDA symbols, bitwise attention parity at tight width and 1,024, sibling isolation, padding, and the 511-token sliding-window fixture.
+The FA3 prototype uses the same Hopper tile sizes and logical row widths as eager stock FA3. Complete prompt K/V tiles are shared, and each answer gets its own copy of the tile that straddles the prompt and answer. The native model accepts `model(input_ids, labels, shared_prefix_kv=(prompt_length, extension))` on ordinary padded choice rows. Its attention layers share complete prompt K/V pages and keep each row's queries, partial page, and answer private. The preflight calls the same package function on frozen Q/K/V. It checks the actual CUDA symbols, bitwise attention parity at tight width and 1,024, sibling isolation, padding, and the 511-token sliding-window fixture.
 
 Use the same H100 environment and CORE cache as above. The FA3 preflight builds against pinned Hopper and CUTLASS sources and writes its results to `report.json`.
 
@@ -58,9 +58,7 @@ unequal-answer fixture (511 prompt tokens, left window 128). Each FA4 report inc
 CUDA symbols, bit mismatches and maximum absolute attention error on valid tokens, sibling
 and padding perturbations, and tight/padded shapes. Stock and candidate timings come from
 unprofiled, warmed CUDA events. Preparation and the first FA4 call are timed separately.
-The paged FA3 arm reports its warmed dispatch time, including its in-extension page-table
-construction. Its Python page packing and FA4's input packing and mask creation are outside
-the attention-only timings.
+The paged FA3 arm reports warmed stock and package wall times, including package-side K/V packing, and a separate dispatch-only timing with prepacked pages. FA4's input packing and mask creation are outside the attention-only timings.
 
 With `--core`, finite outputs and successful prompt, sibling and padding isolation checks
 enable the 352-example SmolLM2 comparison. Numerical differences from FA3 are recorded and
