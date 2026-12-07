@@ -16,6 +16,7 @@ from jinja2 import Template
 import torch
 import torch.distributed as dist
 
+from gpt_lab.evaluate.shared_prefix import shared_prefix_layout
 from gpt_lab.utils.default import DATA_DIR
 from gpt_lab.utils.common import print0, download_file_with_lock
 
@@ -176,8 +177,12 @@ def forward_model(model, input_ids):
     return losses, predictions
 
 
+def _lowest_loss_choice(mean_losses):
+    return mean_losses.index(min(mean_losses))
+
+
 @torch.no_grad()
-def evaluate_example(idx, model, tokenizer, data, device, task_meta):
+def evaluate_example(idx, model, tokenizer, data, device, task_meta, *, shared_prefix_scorer=None):
     """Evaluate a single example, return True if correct, False otherwise"""
     item = data[idx]
     task_type = task_meta['task_type']
@@ -224,6 +229,15 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
                 new_end_idxs.append(e)
         tokens, start_idxs, end_idxs = new_tokens, new_start_idxs, new_end_idxs
 
+    if task_type == 'multiple_choice' and shared_prefix_scorer is not None:
+        plan = shared_prefix_layout(tokens, start_idxs, end_idxs)
+        if plan is not None:
+            mean_losses = shared_prefix_scorer(plan)
+            if mean_losses is not None:
+                if len(mean_losses) != len(tokens):
+                    raise ValueError("Shared-prefix scoring requires one mean NLL per choice")
+                return _lowest_loss_choice(mean_losses) == item['gold']
+
     # Stack up all the sequences into a batch
     pad_token_id = tokenizer.get_bos_token_id() # use BOS as pad token is ok
     input_ids = stack_sequences(tokens, pad_token_id)
@@ -245,15 +259,14 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
         # For MC/schema: find the option with lowest average loss
         mean_losses = [losses[i, si-1:ei-1].mean().item()
                         for i, (si, ei) in enumerate(zip(start_idxs, end_idxs))]
-        pred_idx = mean_losses.index(min(mean_losses))
-        is_correct = pred_idx == item['gold']
+        is_correct = _lowest_loss_choice(mean_losses) == item['gold']
     else:
         raise ValueError(f"Unsupported task type: {task_type}")
 
     return is_correct
 
 
-def evaluate_task(model, tokenizer, data, device, task_meta):
+def evaluate_task(model, tokenizer, data, device, task_meta, *, shared_prefix_scorer=None):
     """
     This function is responsible for evaluating one task across many examples.
     It also handles dispatch to all processes if the script is run with torchrun.
@@ -263,7 +276,8 @@ def evaluate_task(model, tokenizer, data, device, task_meta):
     correct = torch.zeros(len(data), dtype=torch.float32, device=device)
     # stride the examples to each rank
     for idx in range(rank, len(data), world_size):
-        is_correct = evaluate_example(idx, model, tokenizer, data, device, task_meta)
+        is_correct = evaluate_example(idx, model, tokenizer, data, device, task_meta,
+                                      shared_prefix_scorer=shared_prefix_scorer)
         correct[idx] = float(is_correct)
     # sync results across all the processes if running distributed
     if world_size > 1:
@@ -307,9 +321,11 @@ def place_eval_bundle(file_path):
         shutil.move(extracted_bundle_dir, eval_bundle_dir)
     print0(f"Placed eval_bundle directory at {eval_bundle_dir}")
 
-def evaluate_core(model, tokenizer, device, max_per_task=-1):
+def evaluate_core(model, tokenizer, device, max_per_task=-1, *, shared_prefix_scorer=None):
     """
     Evaluate a base model on the CORE benchmark.
+    An optional shared_prefix_scorer(plan) receives eligible cropped multiple-choice
+    inputs. Return a list of mean NLLs in choice order, or None for the stock forward.
     Returns dict with results, centered_results, and core_metric.
     """
     base_dir = DATA_DIR / "core"
@@ -368,7 +384,8 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         if max_per_task > 0:
             data = data[:max_per_task]
 
-        accuracy = evaluate_task(model, tokenizer, data, device, task_meta)
+        accuracy = evaluate_task(model, tokenizer, data, device, task_meta,
+                                 shared_prefix_scorer=shared_prefix_scorer)
         random_baseline = random_baselines[label]
         centered_result = (accuracy - 0.01 * random_baseline) / (1.0 - 0.01 * random_baseline)
         centered_results[label] = centered_result
