@@ -4,11 +4,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import tarfile
-from tempfile import TemporaryDirectory
-from urllib.request import urlretrieve
 
-from stock_patch import adapt_kernel, adapt_params
+from .stock_patch import adapt_kernel, adapt_params, sources
 
 
 FA2 = "e2743ab5b3803bb672b16437ba98a3b1d4576c50"
@@ -27,18 +24,6 @@ def stock_splits(options, heads, width, sms):
                 if i == 1 or math.ceil(blocks / i) != math.ceil(blocks / (i - 1))]
     best = max((work * i / sms) / math.ceil(work * i / sms) for i in eligible)
     return next(i for i in eligible if (work * i / sms) / math.ceil(work * i / sms) >= 0.85 * best)
-
-
-def sources(cache, repo, revision):
-    folder = cache / (repo.split("/")[-1] + "-" + revision)
-    if not folder.is_dir():
-        with TemporaryDirectory(dir=cache) as tmp:
-            tar_path = Path(tmp) / "source.tar.gz"
-            urlretrieve(f"https://codeload.github.com/{repo}/tar.gz/{revision}", tar_path)
-            with tarfile.open(tar_path) as bundle:
-                bundle.extractall(tmp, filter="data")
-            (Path(tmp) / folder.name).rename(folder)
-    return folder
 
 
 def build(cache, device):
@@ -74,7 +59,7 @@ def build(cache, device):
     build_dir = cache / "extension"
     build_dir.mkdir(exist_ok=True)
     module = load(
-        name="gptlab_core_h100_fa2", sources=[str(HERE / "kernel.cu")],
+        name="gptlab_core_h100_fa2", sources=[str(HERE / "shared_fa2.cu")],
         extra_include_paths=[str(HERE), str(include), str(cutlass / "include")],
         extra_cuda_cflags=["-O3", "--use_fast_math", "--expt-relaxed-constexpr",
                            "--expt-extended-lambda", "-gencode=arch=compute_90,code=sm_90",

@@ -8,7 +8,7 @@ import logging
 import traceback
 from typing import Optional, Union
 from types import SimpleNamespace
-from functools import partial
+from functools import cache, partial
 from threading import Lock
 
 import math
@@ -289,6 +289,71 @@ def flash_attention_3_with_multiple_cached_answers(q, k, v, prefix_length, kerne
     q, k, v = _cast_qkv(q, k, v)
     return kernel.forward(q.contiguous(), pages(k), pages(v), shared_tiles,
                           q.size(-1) ** -0.5, window_size[0] if window_size else -1)
+
+
+def _fa4_token_layout(prompt, lengths, width):
+    """Branch -1 is the prompt, -2 is padding. Positions restart on each branch."""
+    valid = prompt + sum(lengths)
+    if prompt < 1 or not lengths or min(lengths) < 1 or width < valid:
+        raise ValueError("invalid prompt, answer lengths, or packed width")
+    branch = [-1] * prompt
+    position = list(range(prompt))
+    for i, length in enumerate(lengths):
+        branch.extend([i] * length)
+        position.extend(range(prompt, prompt + length))
+    return branch + [-2] * (width - valid), position + [0] * (width - valid)
+
+
+def _fa4_branch_mask(branch, position, left):
+    def visible(b, h, q, k):
+        qb, kb = branch[q], branch[k]
+        return ((qb >= -1) & ((kb == -1) | (kb == qb))
+                & (left[q] <= position[k]) & (position[k] <= position[q]))
+    return visible
+
+
+class MaskedFA4:
+    """Forward-only FA4 on a packed prompt and its mutually isolated answers."""
+
+    def __init__(self):
+        from torch.nn.attention.flex_attention import flex_attention
+
+        # Explicit FLASH raises if CuTeDSL is unavailable; fullgraph disallows graph breaks.
+        self.attend = torch.compile(partial(flex_attention, kernel_options={"BACKEND": "FLASH"}),
+                                    fullgraph=True, dynamic=True)
+
+    def prepare(self, prompt, lengths, width, window, device):
+        """Return attention on (batch, head, packed token, channel) Q/K/V for this causal window."""
+        from torch.nn.attention.flex_attention import create_block_mask
+
+        if width < prompt + sum(lengths):
+            raise ValueError("packed width is too short for the prompt and answers")
+        # Mask construction and boundary tiles may index up to the block boundary.
+        block = 128
+        rounded = (width + block - 1) // block * block
+        branch, position = _fa4_token_layout(prompt, lengths, rounded)
+        branch = torch.tensor(branch, device=device, dtype=torch.int32)
+        position = torch.tensor(position, device=device, dtype=torch.int32)
+        left = torch.zeros_like(position) if window < 0 else position - window
+        mask = create_block_mask(_fa4_branch_mask(branch, position, left), None, None,
+                                 width, width, device=device, BLOCK_SIZE=block)
+        return partial(self.attend, block_mask=mask, enable_gqa=True)
+
+    def for_plan(self, plan, device):
+        """Prepare the packed attention used by the Hugging Face shared-prefix scorer."""
+        prompt = plan.prompt_table[0][1]
+        lengths = [row[3] for row in plan.answer_table]
+
+        @cache
+        def prepared_attention(width, window):
+            return self.prepare(prompt, lengths, width, window, device)
+
+        def forward(q, k, v, prompts, answers, stock_width, scale, window):
+            attend = prepared_attention(q.size(0), window)
+            return attend(*(t.transpose(0, 1).unsqueeze(0) for t in (q, k, v)),
+                          scale=scale)[0].transpose(0, 1)
+
+        return SimpleNamespace(forward=forward)
 
 
 def _fa3_qkvpacked_func(qkv, dropout_p=0.0, softmax_scale=None, causal=False,

@@ -21,8 +21,34 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from backend import CUTLASS, FA2, build
-from scorer import Model, Tokenizer, fallback_reason, layout, score, stock_score
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", required=True)
+    parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--kernel", action="store_true")
+    parser.add_argument("--preflight-only", action="store_true",
+                        help="Compile and verify dispatch and parity on the two #6 fixtures, then exit")
+    args = parser.parse_args()
+    if torch.device(args.device).type != "cuda":
+        parser.error("This benchmark requires a CUDA device")
+    if args.preflight_only and not args.kernel:
+        parser.error("--preflight-only requires --kernel")
+    args.cache = args.cache.resolve()
+    args.output.mkdir(parents=True, exist_ok=True)
+    os.environ.update(GPTLAB_CACHE_DIR=str(args.cache), DEVELOPMENT="0")
+    return args
+
+
+if __name__ == "__main__":
+    # Select the study cache before importing GPT-Lab, which reads it at import time.
+    cli_args = parse_args()
+    sys.modules["kernels"] = None
+
+from gpt_lab.evaluate.core_shared_prefix import LlamaModel, fallback_reason, layout, score
+from gpt_lab.model.kernels.build_fa2 import CUTLASS, FA2, build
+from smollm2 import Tokenizer, stock_score
 
 
 MASTER = "ff96e2cd4db79ffc61cadaca5af5ca9d2fdddb06"
@@ -479,25 +505,8 @@ def cohort_timing(stock, run, device, questions):
 
 
 @torch.inference_mode()
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", required=True)
-    parser.add_argument("--cache", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--kernel", action="store_true")
-    parser.add_argument("--preflight-only", action="store_true",
-                        help="Compile and verify dispatch and parity on the two #6 fixtures, then exit")
-    args = parser.parse_args()
-    if args.preflight_only and not args.kernel:
-        parser.error("--preflight-only requires --kernel")
-    args.cache = args.cache.resolve()
-    args.output.mkdir(parents=True, exist_ok=True)
-    os.environ.update(GPTLAB_CACHE_DIR=str(args.cache), DEVELOPMENT="0")
-    sys.modules["kernels"] = None
-
+def main(args):
     device = torch.device(args.device)
-    if device.type != "cuda":
-        parser.error("This benchmark requires a CUDA device")
     path = args.output / "report.json"
     report = {"master": MASTER, "pr61": PACKED, "pr62": PREFIX, "model": MODEL, "flash_attention": FA2,
               "cutlass": CUTLASS, "torch": torch.__version__, "cuda": torch.version.cuda,
@@ -522,7 +531,7 @@ def main():
 
     bundle = args.cache / "data/core/eval_bundle/core.yaml"
     if not bundle.exists():
-        parser.error(f"Stage the CORE bundle at {bundle.parent}")
+        raise SystemExit(f"Stage the CORE bundle at {bundle.parent}")
     import transformers
 
     report["transformers"] = transformers.__version__
@@ -538,7 +547,7 @@ def main():
     tokenizer = Tokenizer(transformers.AutoTokenizer.from_pretrained(
         "HuggingFaceTB/SmolLM2-360M", revision=MODEL, cache_dir=args.cache / "hf",
     ))
-    model = Model(net).eval()
+    model = LlamaModel(net).eval()
     pad = tokenizer.get_bos_token_id()
     rows = load_fixture(prefix, tokenizer, args.cache, (6,) if args.preflight_only else EIGHT)
     preflight_rows = {key: rows[key] for key in ("6", "6-unequal")}
@@ -631,4 +640,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(cli_args)

@@ -1,13 +1,12 @@
-"""Flat CORE inputs and the full-forward shared FA2 experiment."""
+"""Score shared-prompt CORE choices with Llama and the packed FA2 or masked FA4 backend."""
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
 
-from backend import stock_splits
+from gpt_lab.model.kernels.build_fa2 import stock_splits
 
 
 @dataclass
@@ -42,7 +41,7 @@ def layout(prepared):
     return Layout(tokens, positions, [(0, p)], table, predictors, targets, max(map(len, rows)))
 
 
-class Model(torch.nn.Module):
+class LlamaModel(torch.nn.Module):
     max_seq_len = 2048
 
     def __init__(self, net):
@@ -67,39 +66,28 @@ class Model(torch.nn.Module):
         return self.loss_from_logits(logits, labels, reduction)
 
 
-class Tokenizer:
-    def __init__(self, tokenizer):
-        self.native = tokenizer
-
-    def get_bos_token_id(self):
-        return self.native.bos_token_id
-
-    def __call__(self, texts, *, prepend):
-        return [[prepend, *tokens] for tokens in self.native(texts, add_special_tokens=False)["input_ids"]]
-
-
 @contextmanager
 def attention(model, kernel, prompt_table, answer_table, width, observe=None):
-    from transformers import AttentionInterface
-    from transformers.models.llama import modeling_llama
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
     def shared(module, q, k, v, attention_mask, *, scaling, dropout, **kwargs):
         assert q.size(0) == 1 and dropout == 0 and attention_mask is None
         out = kernel.forward(*(t[0].transpose(0, 1).contiguous() for t in (q, k, v)),
-                             prompt_table, answer_table, width, scaling, -1)
+                             prompt_table, answer_table, width, scaling, model.window_sizes[module.layer_idx][0])
         if observe is not None:
             observe(f"{module.layer_idx}.attention", out.reshape(1, out.size(0), -1))
         return out.unsqueeze(0), None
 
-    name = getattr(kernel, "attention_name", "gptlab_core_shared_fa2")
-    AttentionInterface.register(name, shared)
+    # Each live forward owns a distinct local registry entry and its own captured tensors.
+    name = f"gpt_lab_shared_prefix_{id(shared):x}"
     old = model.config._attn_implementation
+    ALL_ATTENTION_FUNCTIONS[name] = shared
     try:
         model.config._attn_implementation = name
-        with patch.object(modeling_llama, "create_causal_mask", return_value=None):
-            yield
+        yield
     finally:
         model.config._attn_implementation = old
+        del ALL_ATTENTION_FUNCTIONS[name]
 
 
 def fallback_reason(plan, model, device, kernel):
@@ -107,6 +95,8 @@ def fallback_reason(plan, model, device, kernel):
         return "unaligned_or_empty_choices"
     if kernel is None:
         return "kernel_unavailable"
+    if torch.device(device).type != "cuda":
+        return "unsupported_device"
     heads = model.config.num_attention_heads
     if (model.config.hidden_size // heads != 64 or model.config.model_type != "llama"
             or next(model.parameters()).dtype != torch.bfloat16):
@@ -133,16 +123,3 @@ def score(plan, model, kernel, device, pad, width=None, observe=None):
     means = torch.stack([row.mean() for row in losses])
     winner = means.masked_fill(means.isnan(), torch.inf).argmin().masked_fill(means[0].isnan(), 0)
     return logits.split(lengths), losses, means, winner
-
-
-def stock_score(prepared, model, core, device, pad):
-    rows, starts, ends = prepared
-    ids = core.stack_sequences(rows, pad).to(device)
-    out = model(ids, ids.roll(-1, dims=1), reduction="none")
-    loss = out.loss.view_as(ids)
-    spans = [slice(a - 1, b - 1) for a, b in zip(starts, ends)]
-    logits = [out.logits[i, span] for i, span in enumerate(spans)]
-    losses = [loss[i, span] for i, span in enumerate(spans)]
-    means = torch.stack([row.mean() for row in losses])
-    winner = means.masked_fill(means.isnan(), torch.inf).argmin().masked_fill(means[0].isnan(), 0)
-    return logits, losses, means, winner

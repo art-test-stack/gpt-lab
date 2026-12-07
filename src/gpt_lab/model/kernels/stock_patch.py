@@ -1,5 +1,9 @@
 """Adapt the pinned FA2 dense forward without changing its MMA or softmax."""
 import re
+import tarfile
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.request import urlretrieve
 
 
 def replace_once(text, old, new):
@@ -54,3 +58,15 @@ def adapt_params(source):
     const int* core_answers;
     const int* core_prompts;""",
     )
+
+
+def sources(cache, repo, revision):
+    folder = cache / (repo.split("/")[-1] + "-" + revision)
+    if not folder.is_dir():
+        with TemporaryDirectory(dir=cache) as tmp:
+            tar_path = Path(tmp) / "source.tar.gz"
+            urlretrieve(f"https://codeload.github.com/{repo}/tar.gz/{revision}", tar_path)
+            with tarfile.open(tar_path) as bundle:
+                bundle.extractall(tmp, filter="data")
+            (Path(tmp) / folder.name).rename(folder)
+    return folder

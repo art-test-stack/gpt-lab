@@ -6,17 +6,13 @@ from importlib.metadata import version
 import json
 import math
 import os
+import re
 from pathlib import Path
-import shutil
-import subprocess
+from time import perf_counter
 from unittest.mock import patch
-
-from stock_patch import replace_once
 
 
 FA3 = "kernels-community/flash-attn3@60400de0ac5203ddd3cf4658a19944cbfea1d684"
-SOURCE = "71242fd3e91e5b51a70b75d7b8f418e25d881336"
-CUTLASS = "b995f933179c22d3fe0d871c3a53d11e4681950f"  # v4.0.0
 TILE = 128
 HERE = Path(__file__).resolve().parent
 
@@ -41,57 +37,12 @@ def sources_for_tiles(prompt, answers, stock_width):
     return shared, indices
 
 
-def patched_headers(source):
-    kernel = (source / "flash_fwd_kernel_sm90.h").read_text()
-    kernel = replace_once(kernel, "class FlashAttnFwdSm90 {", "class SharedFlashAttnFwdSm90 {")
-    kernel = replace_once(kernel, "        TileSchedulerParams scheduler{};",
-                          "        TileSchedulerParams scheduler{};\n        int logical_seqlen_k;")
-    kernel = replace_once(kernel, "TileScheduler::to_underlying_arguments(args.scheduler)\n",
-                          "TileScheduler::to_underlying_arguments(args.scheduler),\n            args.scheduler.seqlen_k\n")
-    padded_length = ("!params.mainloop.ptr_pagetable ? size<0>(params.mainloop.shape_K) : "
-                     "size<0>(params.mainloop.shape_K) * size<1>(params.mainloop.shape_pagetable)")
-    assert kernel.count(padded_length) == 2, "expected matching producer and consumer length sites"
-    kernel = kernel.replace(padded_length, "params.logical_seqlen_k")
-    launch = (source / "flash_fwd_launch_template.h").read_text()
-    launch = replace_once(launch, "flash::FlashAttnFwdSm90<", "flash::SharedFlashAttnFwdSm90<")
-    launch = replace_once(launch, "params.seqlen_k / params.page_size",
-                          "cute::ceil_div(params.seqlen_k, params.page_size)")
-    return {"flash_fwd_kernel_sm90.h": kernel, "flash_fwd_launch_template.h": launch}
-
-
-def build(cache, device):
-    import torch
-    from torch.utils.cpp_extension import CUDA_HOME, load
-    from backend import sources
-
-    assert torch.cuda.get_device_capability(device) == (9, 0)
-    assert torch.__version__ == "2.11.0+cu128" and torch.version.cuda == "12.8" and CUDA_HOME is not None
-    if shutil.which("ninja") is None:
-        raise RuntimeError("Ninja is required on PATH to build the FA3 preflight extension")
-    nvcc = subprocess.check_output([str(Path(CUDA_HOME) / "bin/nvcc"), "--version"], text=True)
-    assert "release 12.8" in nvcc
-    cache.mkdir(parents=True, exist_ok=True)
-    source = sources(cache, "huggingface/kernels-community", SOURCE) / "flash-attn3/src/flash-attn"
-    cutlass = sources(cache, "NVIDIA/cutlass", CUTLASS)
-    overlay = cache / "shared-fa3"
-    overlay.mkdir(exist_ok=True)
-    for name, text in patched_headers(source).items():
-        (overlay / name).write_text(text)
-    os.environ.setdefault("MAX_JOBS", "2")
-    return load(name="gptlab_core_shared_fa3", sources=[str(HERE / "shared_fa3.cu")],
-                extra_include_paths=[str(overlay), str(source), str(cutlass / "include")],
-                extra_cuda_cflags=["-O3", "--use_fast_math", "--expt-relaxed-constexpr", "--expt-extended-lambda",
-                                   "-gencode=arch=compute_90a,code=sm_90a",
-                                   "-DCUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED", "-DCUTLASS_ENABLE_GDC_FOR_SM90",
-                                   "-DCUTLASS_DEBUG_TRACE_LEVEL=0", "-DNDEBUG"],
-                build_directory=str(overlay), verbose=True)
-
-
 def load_model(device, cache):
     import torch
     import transformers
     from benchmark import MODEL
-    from scorer import Model, Tokenizer
+    from gpt_lab.evaluate.core_shared_prefix import LlamaModel
+    from smollm2 import Tokenizer
 
     assert version("transformers") == "5.6.2"
     assert version("kernels") == "0.18.3"
@@ -115,7 +66,7 @@ def load_model(device, cache):
     options = dict(revision=MODEL, cache_dir=cache / "hf")
     net = transformers.AutoModelForCausalLM.from_pretrained(
         checkpoint, attn_implementation=FA3, dtype=torch.bfloat16, use_safetensors=True, **options)
-    model = Model(net.to(device).eval()).eval()
+    model = LlamaModel(net.to(device).eval()).eval()
     tokenizer = Tokenizer(transformers.AutoTokenizer.from_pretrained(checkpoint, **options))
     assert net.config.hidden_size // net.config.num_attention_heads == 64
     assert all(p.dtype == torch.bfloat16 for p in net.parameters())
@@ -145,6 +96,107 @@ def stock_q6(stock, prefix, model, tokenizer, cache, device):
         stock.forward_model(model, ids)
     assert len(captured) == 3, "the native FA3 call did not expose one layer of Q/K/V"
     return captured, starts[0], [b - a for a, b in zip(starts, ends)]
+
+
+def warmed(run, device, *, events):
+    import torch
+    from benchmark import measure
+
+    torch.cuda.synchronize(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    alloc = torch.cuda.memory_allocated(device)
+    timings = measure(run, device, event=events)
+    peak = torch.cuda.max_memory_allocated(device)
+    return {**timings, "unit": "ms" if events else "s", "peak_allocated_bytes": peak,
+            "peak_above_start_bytes": peak - alloc}
+
+
+def fa4_probe(arm, native, qkv, prompt, lengths, window, device):
+    import torch
+    from benchmark import bitwise, kernels
+
+    valid = prompt + sum(lengths)
+    def pack(t, width, pad):
+        parts = [t[0, :prompt], *(t[i, prompt:prompt + n] for i, n in enumerate(lengths))]
+        flat = torch.nn.functional.pad(torch.cat(parts), (0, 0, 0, 0, 0, width - valid), value=pad)
+        return flat.transpose(0, 1).unsqueeze(0)
+
+    def rows(out):
+        flat = out[0].transpose(0, 1)
+        tails = flat[prompt:valid].split(lengths)
+        return [torch.cat((flat[:prompt], tail)) for tail in tails]
+
+    def difference(reference, candidate):
+        mismatch = 0
+        max_abs = 0.0
+        first = None
+        for i, (a, b) in enumerate(zip(reference, candidate, strict=True)):
+            different = bitwise(a, b).reshape_as(a)
+            mismatch += int(different.sum())
+            if first is None and different.any():
+                token, head, channel = different.nonzero()[0].tolist()
+                first = dict(answer=i, logical_position=token, head=head, channel=channel)
+            error = (a.float() - b.float()).abs().max()
+            if not torch.isfinite(error):
+                max_abs = None
+            elif max_abs is not None:
+                max_abs = max(max_abs, error.item())
+        return dict(bit_mismatches=mismatch, max_abs_error=max_abs, first_difference=first)
+
+    def stock():
+        return native(*qkv, causal=True, window_size=(window, 0))
+
+    stock_out, stock_profile = kernels(stock, device)
+    stock_rows = [stock_out[i, :prompt + n] for i, n in enumerate(lengths)]
+    prefix_bits = sum(int(bitwise(t[:1, :prompt].expand_as(t[:, :prompt]), t[:, :prompt]).sum())
+                      for t in qkv)
+    result = dict(prompt=prompt, lengths=lengths, window=window, prefix_qkv_bit_mismatches=prefix_bits,
+                  stock_symbols=stock_profile["symbols"], stock_warm=warmed(stock, device, events=True))
+    outputs = {}
+    for name, width in (("tight", valid), ("wide", max(1024, valid))):
+        torch.cuda.synchronize(device)
+        start = perf_counter()
+        packed = tuple(pack(t, width, 0) for t in qkv)
+        attend = arm.prepare(prompt, lengths, width, window, device)
+        torch.cuda.synchronize(device)
+        prep_s = perf_counter() - start
+
+        def run():
+            return attend(*packed)
+
+        start = perf_counter()
+        output = run()
+        torch.cuda.synchronize(device)
+        first_s = perf_counter() - start
+        _, profile = kernels(run, device)
+        fa4_symbols = [s for s in profile["symbols"] if
+                       any(tag in s.lower() for tag in ("cutlass_", "flashattentionforward", "flash_fwd_sm90"))]
+        if not fa4_symbols or not any("FlashAttnFwdSm90" in s for s in stock_profile["symbols"]):
+            raise RuntimeError(f"CUDA dispatch was not observed: stock={stock_profile}, FA4={profile}")
+        outputs[name] = rows(output)
+        result[name] = dict(width=width, preparation_seconds=prep_s, first_call_seconds=first_s,
+                            cuda_symbols=profile["symbols"], flash_symbols=fa4_symbols,
+                            **difference(stock_rows, outputs[name]),
+                            warm=warmed(run, device, events=True))
+        if name == "wide":
+            padded = tuple(pack(t, width, 17) for t in qkv)
+            result["changed_padding"] = difference(outputs[name], rows(attend(*padded)))
+        else:
+            q, k, v = packed
+            changed_v = v.clone()
+            changed_v[:, :, prompt:prompt + lengths[0]] += 8
+            changed = rows(attend(q, k, changed_v))
+            result["changed_sibling"] = difference([outputs[name][0][:prompt], *outputs[name][1:]],
+                                                    [changed[0][:prompt], *changed[1:]])
+            result["mutation_changed_own_answer"] = not torch.equal(outputs[name][0], changed[0])
+
+    result["changed_width"] = difference(outputs["tight"], outputs["wide"])
+    result["isolation_passed"] = (prefix_bits == 0 and result["mutation_changed_own_answer"] and
+                                  all(result[k]["bit_mismatches"] == 0 for k in ("changed_padding", "changed_sibling")) and
+                                  all(result[k]["max_abs_error"] is not None for k in ("tight", "wide")))
+    result["bitwise_passed"] = (result["isolation_passed"] and
+                                all(result[k]["bit_mismatches"] == 0 for k in ("tight", "wide", "changed_width")))
+    return result
 
 
 def probe(native, extension, qkv, prompt, lengths, window, device):
@@ -194,8 +246,6 @@ def probe(native, extension, qkv, prompt, lengths, window, device):
                 first = dict(answer=i, logical_position=position, head=head, channel=channel)
         return dict(mismatches=count, first=first)
 
-    from masked_fa4 import warmed
-
     tight_run = prepare_run(valid_tokens, 0)
     tight, tight_profile = kernels(tight_run, device)
     wide, wide_profile = kernels(prepare_run(1024, 0), device)
@@ -232,13 +282,21 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="Directory for the attention preflight report")
     parser.add_argument("--arm", choices=("paged-fa3", "masked-fa4"), default="paged-fa3")
     parser.add_argument("--core", action="store_true", help="Audit and time the 352-example slice after FA4 isolation checks")
+    parser.add_argument("--kernel-repo", metavar="OWNER/NAME@COMMIT",
+                        help="Load the precompiled paged FA3 kernel at this exact Hub commit")
     args = parser.parse_args()
+    if args.kernel_repo:
+        repo_id, sep, revision = args.kernel_repo.partition("@")
+        if (args.arm != "paged-fa3" or not sep or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo_id)
+                or not re.fullmatch(r"[0-9a-f]{40}", revision)):
+            parser.error("--kernel-repo requires paged-fa3 and OWNER/NAME@<40-character commit SHA>")
     if args.core and args.arm != "masked-fa4":
         parser.error("--core applies to --arm masked-fa4")
     args.cache = args.cache.resolve()
     os.environ.update(GPTLAB_CACHE_DIR=str(args.cache), DEVELOPMENT="0")
 
     import torch
+    from gpt_lab.model.kernels.build_fa3 import SOURCE, CUTLASS, build
     from benchmark import MASTER, MODEL, PREFIX, archive, core_module
 
     device = torch.device(args.device)
@@ -262,16 +320,21 @@ def main():
     if torch.cuda.get_device_capability(device) != (9, 0):
         parser.error("this comparison targets Hopper SM90")
     if args.arm == "paged-fa3":
-        report["status"] = "building"
+        report["kernel_repo"] = args.kernel_repo
+        report["status"] = "loading_prebuilt" if args.kernel_repo else "building"
         save()
         try:
-            extension = build(args.cache / "core-h100-source", device)
+            if args.kernel_repo:
+                from kernels import get_kernel
+                extension = get_kernel(repo_id, revision=revision, trust_remote_code=[repo_id])
+            else:
+                extension = build(args.cache / "core-h100-source")
         except Exception as error:
-            report.update(status="build_failed", error=str(error))
+            report.update(status="load_failed" if args.kernel_repo else "build_failed", error=str(error))
             save()
             raise
     else:
-        from masked_fa4 import MaskedFA4, probe as fa4_probe
+        from gpt_lab.model.flash_attn import MaskedFA4
         from importlib.metadata import packages_distributions
 
         report["backend"] = "FlexAttention FLASH (CuTeDSL)"
@@ -317,7 +380,6 @@ def main():
         failed = any(not item["bitwise_passed"] for item in checks)
         if args.core and all(item["isolation_passed"] for item in checks):
             from benchmark import EXAMPLES_PER_TASK, candidate_evaluation, correctness
-            from masked_fa4 import warmed
 
             def candidate(audit=False):
                 return candidate_evaluation(stock, prefix, model, tokenizer, device, None,

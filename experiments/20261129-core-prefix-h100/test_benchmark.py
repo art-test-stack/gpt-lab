@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from benchmark import BIT_CHECKS, attention_differences, correctness, fixtures_passed
-from scorer import layout
+from gpt_lab.evaluate.core_shared_prefix import layout
 
 
 def test_correctness_ignores_runtimes_and_checks_slice_and_output_bits():
