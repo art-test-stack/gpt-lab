@@ -627,12 +627,14 @@ transformer:
   muon_qkv: projection
 ```
 
-Fresh runs can also pass `--muon-qkv joint|projection|head` to `gpt-lab train auto`;
+Fresh runs can also pass `--muon-qkv joint|projection|head|rope` to `gpt-lab train auto`;
 an explicit CLI value overrides the loaded optimizer YAML profile.
 
 - `joint` (default) updates the entire QKV matrix together.
 - `projection` updates Q, K, and V independently, including unequal row counts in GQA.
 - `head` updates each Q, K, and V head independently.
+- `rope` (Muon with rotary encoding) applies a complex Polar Express update to adjacent
+  rows of each Q and K head. Each V head uses the ordinary real per-head update.
 
 All modes retain one fused QKV linear projection. Attention dispatch and the packed-attention
 opt-in are independent of this setting. Split modes reuse the compiled optimizer step on

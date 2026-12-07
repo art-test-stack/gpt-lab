@@ -465,8 +465,11 @@ class OptimizerConfig(BaseModel):
             group_allowed = allowed | ({"anvil_spectral"} if group["opt"] == "normuon" else set())
             if name == "transformer" and group["opt"] in ("muon", "normuon"):
                 group_allowed.add("muon_qkv")
-                if group["muon_qkv"] not in ("joint", "projection", "head"):
-                    raise ValueError("transformer.muon_qkv must be joint, projection, or head")
+                modes = ("joint", "projection", "head")
+                if group["opt"] == "muon":
+                    modes += ("rope",)
+                if group["muon_qkv"] not in modes:
+                    raise ValueError(f"{group['opt']} transformer.muon_qkv must be one of {modes}")
             if set(group) - group_allowed:
                 raise ValueError(f"Unsupported optimizer parameters in {name}: {sorted(set(group) - group_allowed)}")
             for key in ("lr", "weight_decay"):

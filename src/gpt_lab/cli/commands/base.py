@@ -34,7 +34,7 @@ def add_common_arguments(parser: ArgumentParser) -> None:
 
 
 def add_auto_arguments(parser: ArgumentParser) -> None:
-    parser.add_argument('--muon-qkv', choices=('joint', 'projection', 'head'), default=None, help='Override transformer.muon_qkv in the loaded Muon/NorMuon optimizer profile; attention execution is unchanged.')
+    parser.add_argument('--muon-qkv', choices=('joint', 'projection', 'head', 'rope'), default=None, help='Override transformer.muon_qkv. With Muon, rope pairs the rotary rows of each Q/K head.')
     parser.add_argument('--architecture-config', type=str, default=None, help='Architecture defaults from a YAML file; explicit options override the file before scaling.')
     parser.add_argument('--disable-value-embeds', type=boolean, nargs='?', const=True, default=SUPPRESS, help='Disable value tables and gates. Bare flag means true; false overrides a preset. Remove value_embs from --tie-embeddings when disabled.')
     parser.add_argument('--freeze-res-connections', type=boolean, nargs='?', const=True, default=SUPPRESS, help='Freeze residual mixing parameters. Bare flag means true; false overrides a preset.')
