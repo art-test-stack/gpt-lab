@@ -8,15 +8,18 @@ from unittest.mock import MagicMock, Mock
 import pytest
 
 
-@pytest.mark.parametrize('module_name', ['dataloaders', 'tokenizer_scaling'])
+SCALING_MODULE = 'experiments.20261220-tokenizer-scaling.tokenizer_scaling'
+
+
+@pytest.mark.parametrize('module_name', ['experiments.dataloaders', SCALING_MODULE])
 def test_standalone_entry_point(module_name, monkeypatch, capsys):
-    module = importlib.import_module(f'experiments.{module_name}')
+    module = importlib.import_module(module_name)
     execute = Mock()
     monkeypatch.setattr(module, 'run', execute)
     with pytest.raises(SystemExit) as error:
         module.main(['--help'])
     assert error.value.code == 0
-    assert f'python -m experiments.{module_name}' in capsys.readouterr().out
+    assert f'python -m {module_name}' in capsys.readouterr().out
     execute.assert_not_called()
     assert module.main([]) == 0
     assert vars(execute.call_args.args[0]) == vars(module.build_parser().parse_args([]))
@@ -24,7 +27,7 @@ def test_standalone_entry_point(module_name, monkeypatch, capsys):
 
 def test_experiment_defaults(monkeypatch, tmp_path):
     from experiments.dataloaders import build_parser as dataloader_parser
-    scaling = importlib.import_module('experiments.tokenizer_scaling')
+    scaling = importlib.import_module(SCALING_MODULE)
     monkeypatch.setenv('GPTLAB_CACHE_DIR', str(tmp_path / 'cache'))
     bench = dataloader_parser().parse_args([])
     assert (bench.mode, bench.loader, bench.batch_size, bench.seq_len, bench.num_batches, bench.buffer_size, bench.num_docs, bench.device, bench.bos_id) == ('synthetic', 'all', 8, 2048, 20, 1000, 20000, 'cpu', 1)
@@ -65,7 +68,7 @@ def test_scaling_resume_metadata_and_no_import_downloads(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, 'regex', SimpleNamespace())
     monkeypatch.setitem(sys.modules, 'tqdm', SimpleNamespace(tqdm=lambda iterable, **kwargs: iterable))
     monkeypatch.setitem(sys.modules, 'requests', SimpleNamespace(get=Mock(side_effect=AssertionError('network access'))))
-    name = 'experiments.tokenizer_scaling'
+    name = SCALING_MODULE
     # Remove afterwards so mocked imports cannot leak into the existing suite.
     monkeypatch.delitem(sys.modules, name, raising=False)
     module = importlib.import_module(name)
@@ -112,7 +115,7 @@ def test_experiment_resume_forwards_saved_corpus_and_process_cap(tmp_path, monke
     pool = MagicMock()
     pool.return_value.__enter__.return_value = executor
     monkeypatch.setattr(concurrent.futures, 'ProcessPoolExecutor', pool)
-    module_name = 'experiments.tokenizer_scaling'
+    module_name = SCALING_MODULE
     monkeypatch.delitem(sys.modules, module_name, raising=False)
     module = importlib.import_module(module_name)
     try:
@@ -120,10 +123,10 @@ def test_experiment_resume_forwards_saved_corpus_and_process_cap(tmp_path, monke
         result_dir.mkdir()
         corpus_dir = tmp_path / 'chosen-corpus'
         corpus_dir.mkdir()
-        meta = dict(corpus_dir=str(corpus_dir), corpus_sizes_gb='0.01', vocab_sizes='512',
+        meta = dict(metrics_version=module.METRICS_VERSION, corpus_dir=str(corpus_dir), corpus_sizes_gb='0.01', vocab_sizes='512',
                     pat_strs='gpt2', baselines='gpt2', num_procs=None, seed=123)
         (result_dir / 'meta.json').write_text(json.dumps(meta))
-        module.store_single_result({'baseline': 'gpt2'}, result_dir / 'gpt2.pkl')
+        module.store_single_result({'baseline': 'gpt2', 'metrics_version': module.METRICS_VERSION}, result_dir / 'gpt2.pkl')
         args = module.build_parser().parse_args(['--resume'])
         args.result_dir = str(result_dir)
         module.run(args)
@@ -136,3 +139,95 @@ def test_experiment_resume_forwards_saved_corpus_and_process_cap(tmp_path, monke
         assert json.loads((result_dir / 'meta.json').read_text()) == meta
     finally:
         sys.modules.pop(module_name, None)
+
+
+@pytest.mark.parametrize("trainer", ["gigatoken", "bpe", "rbpe"])
+def test_parquet_scaling_runner_and_resume(tmp_path, monkeypatch, trainer):
+    import json
+    import pickle
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    scaling = importlib.import_module(SCALING_MODULE)
+    if trainer == "gigatoken":
+        pytest.importorskip("gigatoken")
+    if trainer == "rbpe":
+        pytest.importorskip("gpt_lab_rust_bpe")
+    defaults = scaling.build_parser().parse_args([])
+    assert (defaults.trainer, defaults.cache_mib) == ("gigatoken", 256)
+    path = tmp_path / "input.parquet"
+    pq.write_table(pa.table({"text": ["aaaa", "éé"]}), path)
+    output = tmp_path / "results"
+    monkeypatch.setattr(scaling.Tokenizer, "from_pretrained", Mock(return_value=SimpleNamespace(n_vocab=123)))
+    monkeypatch.setattr(scaling, "eval_tokenizer", Mock(return_value={}))
+    scaling.main([
+        *([] if trainer == "gigatoken" else ["--trainer", trainer]),
+        "--corpus-dir", str(path), "--baselines", "gpt2",
+        "--result-dir", str(output), "--vocab-sizes", "258,259",
+        "--corpus-sizes-gb", f"{4 / 2**30},{8 / 2**30}",
+        *(["--cache-mib", "4"] if trainer == "rbpe" else []),
+    ])
+    if trainer == "rbpe":
+        assert json.loads((output / "meta.json").read_text())["cache_mib"] == 4
+    runs = [pickle.loads(p.read_bytes()) for p in output.glob(f"*-{trainer}-*.pkl")]
+    assert all(run["metrics_version"] == 2 for run in runs)
+    assert sorted((run["nb_bytes_trained"], run["vocab_size"]) for run in runs) == [
+        (4, 258), (4, 259), (8, 258), (8, 259)
+    ]
+    monkeypatch.setattr(scaling, "run_tokenizer_experiment", Mock(side_effect=AssertionError))
+    scaling.main(["--resume", "--result-dir", str(output)])
+    scaling.store_single_result({"baseline": "gpt2"}, output / "gpt2.pkl")
+    with pytest.raises(ValueError, match="Incompatible metrics"):
+        scaling.run(scaling.build_parser().parse_args(["--resume", "--result-dir", str(output)]))
+
+
+def test_scaling_refuses_legacy_resume(tmp_path):
+    scaling = importlib.import_module(SCALING_MODULE)
+    metadata = tmp_path / "meta.json"
+    metadata.write_text('{"corpus_sizes_gb":"1"}')
+    args = scaling.build_parser().parse_args(["--resume", "--result-dir", str(tmp_path)])
+    with pytest.raises(ValueError, match="fresh --result-dir"):
+        scaling.run(args)
+    assert metadata.read_text() == '{"corpus_sizes_gb":"1"}'
+
+
+def test_scaling_metrics_use_corpus_totals(monkeypatch):
+    scaling = importlib.import_module(SCALING_MODULE)
+    monkeypatch.setattr(scaling, "eval_sets", [{"metricname": "sample"}, {"metricname": "other"}])
+    corpus = SimpleNamespace(iterator=lambda: iter(["éé", "a", " "]))
+    other = SimpleNamespace(iterator=lambda: iter(["aa"]))
+    monkeypatch.setattr(scaling, "get_eval_corpus", lambda ds: {"sample": corpus, "other": other}[ds["metricname"]])
+    tokenizer = SimpleNamespace(encode=lambda text, **kw: list(text.encode()), decode=lambda ids: bytes(ids).decode())
+    results = scaling.eval_tokenizer(tokenizer)
+    assert results["other"]["nb_unique_tokens"] == 1
+    metrics = results["sample"]
+    assert metrics["accuracy"] == 1
+    assert metrics["nb_unique_tokens"] == 3
+    assert metrics["tokens_per_bytes"] == 1
+    assert metrics["nb_char_by_token_avg"] == 3 / 5
+    assert metrics["compression_ratio"] == 5 / 3
+    assert metrics["renyi_entropy"] > 0
+    assert 0 < metrics["entropy_efficiency"] < 1
+    assert scaling.entropy_efficiency({1: 5}) == 0
+
+
+def test_scaling_unused_ratio_plot(tmp_path):
+    scaling = importlib.import_module(SCALING_MODULE)
+    plots = importlib.import_module("experiments.20261220-tokenizer-scaling.plot_scaling")
+    for name, unique, fields in [
+        ("base", 100, {"baseline": "gpt2", "pattern": "gpt2"}),
+        ("a", 750, {"pattern": "pat_str-gpt2", "nb_bytes_trained": 20}),
+        ("b", 500, {"pattern": "pat_str-gpt2", "nb_bytes_trained": 10}),
+    ]:
+        result = dict(metrics_version=2, vocab_size=1000, evaluation={"ds": {"nb_unique_tokens": unique}}, **fields)
+        scaling.store_single_result(result, tmp_path / f"{name}.pkl")
+
+    fig = plots.plot_dataset("ds", plots.load_results(tmp_path), "nb_bytes_trained", "unused_token_ratio", "Unused Token Ratio")
+    try:
+        ax = fig.axes[0]
+        assert ax.get_xscale() == "log"
+        assert list(ax.lines[0].get_xdata()) == [10, 20]
+        assert list(ax.lines[0].get_ydata()) == [0.5, 0.25]
+        assert ax.collections[0].get_segments()[0][0, 1] == pytest.approx(0.9)
+    finally:
+        plots.plt.close(fig)

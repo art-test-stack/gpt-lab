@@ -207,6 +207,41 @@ wheels = [
 ]
 
 [[package]]
+name = "awkward"
+version = "2.15.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "awkward-cpp" },
+    { name = "fsspec" },
+    { name = "numpy" },
+    { name = "packaging" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/d4/27/3c39aad444a00ad35183998122558781a01c6fe55a8c0e79f81b8f98bc7c/awkward-2.15.1.tar.gz", hash = "sha256:02c121f260fcc5965fca6ed5dd8b5e502c977ea893943265dcbbbb5ccc5bc343", size = 6548790, upload-time = "2026-11-18T20:32:29.42Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/39/f7/a772195f7badc2dca53ddb27dca1ffaca804c089b533ed09c3eeed0b22d1/awkward-2.15.1-py3-none-any.whl", hash = "sha256:d33fee2a1f64352f405c21802a0dc42d77d7a82ce8c216abcc65f71da5eccd6a", size = 935607, upload-time = "2026-11-18T20:32:27.041Z" },
+]
+
+[[package]]
+name = "awkward-cpp"
+version = "59"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ce/28/83f9daf7dc4a4d9c4db7824400ffde7c69e5e7068cd091061f2cabf1001f/awkward_cpp-59.tar.gz", hash = "sha256:4fb41567fc36ac2791630a138172abc4ea2875aa109055eaf7bfc6538455f5ab", size = 1507451, upload-time = "2026-11-18T20:17:42.198Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/37/7e/79b10dbd11c1f2510eb9349e474b06f6e8e80bc6424b41045d0c7badb4e3/awkward_cpp-59-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:d2274f9881ab110f34b1923a2130f9e90addc4a8d24ffe6fa78c27231dd6fe09", size = 636059, upload-time = "2026-11-18T20:16:14.621Z" },
+    { url = "https://files.pythonhosted.org/packages/5e/32/4a4b6d88284b6bc11ae616629c53d3224f76d1b9ed6e6313c71744b3cd06/awkward_cpp-59-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:e9f839fc96a187f9c4b5e5e985afa2872c2b8e29d5d44160c1565e867448b145", size = 586926, upload-time = "2026-11-18T20:16:16.43Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/92/62a24d7246b2ff7f353b6773c7007a34d7cae49aef4d561b7a369b673b73/awkward_cpp-59-cp312-cp312-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:2bc5e300702a6aed179bfbfd03ba2b5fa4993789436291d2385cb03d522880e0", size = 622913, upload-time = "2026-11-18T20:16:17.86Z" },
+    { url = "https://files.pythonhosted.org/packages/fa/f5/877871503e75a12025f540b68834f5b748fa44c87ec8198fa423a3f44949/awkward_cpp-59-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:04b40bbf1d54ba73730f48542cad76fc2683bb0836ec7b774c22c5d735f824b2", size = 696096, upload-time = "2026-11-18T20:16:19.452Z" },
+    { url = "https://files.pythonhosted.org/packages/27/fa/d842aced5739d3d8b8a23b659ffc067049a68694932844e2c2951d39c7b7/awkward_cpp-59-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:a890bcb6669589d41964ba68ec53650ad8f748be3b6788a04ad3a1843a33a6ad", size = 1629515, upload-time = "2026-11-18T20:16:20.946Z" },
+    { url = "https://files.pythonhosted.org/packages/34/2a/9200ecd78ee1aa6f59d1119dcb224f6aeba4e3c3e5415d80c5fe481c48dc/awkward_cpp-59-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:b2816e14a6cb8181b8ff30abd6ae8ca5a6fe2ea4a69cbc3a8f4149a22d15ff25", size = 1742304, upload-time = "2026-11-18T20:16:22.417Z" },
+    { url = "https://files.pythonhosted.org/packages/56/4e/bae967aa767c43f86f199c67881055c18d6ed2625915c567b784ddd4ca7f/awkward_cpp-59-cp312-cp312-win32.whl", hash = "sha256:0e4d5d016520238bf81b00a003af4f129eea6d6546044abf0e33c4db3188247b", size = 713180, upload-time = "2026-11-18T20:16:23.99Z" },
+    { url = "https://files.pythonhosted.org/packages/09/e1/dffd202caa440300a13470c1984819f6a7b8d214ce28757323d43f308b7d/awkward_cpp-59-cp312-cp312-win_amd64.whl", hash = "sha256:f68d18e08e19f3f7be70c55dd656fe786e49d8ea600b5df45ebaed2da9e5b8ad", size = 743911, upload-time = "2026-11-18T20:16:25.41Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/e9/3de58c964244761bfab0331668809ff012b5b4a8396f2114b28e3cdef590/awkward_cpp-59-cp312-cp312-win_arm64.whl", hash = "sha256:d6ac6e5028907499b55aa30d1aff99d3ada9ea6538d917196d556554ac765b16", size = 903339, upload-time = "2026-11-18T20:16:26.837Z" },
+]
+
+[[package]]
 name = "babel"
 version = "2.18.0"
 source = { registry = "https://pypi.org/simple" }
@@ -663,6 +698,16 @@ http = [
 ]
 
 [[package]]
+name = "gigatoken"
+version = "0.11.0"
+source = { git = "https://github.com/art-test-stack/gigatoken.git?rev=b0feb4756633dc23be22be696ebbe13ece81d2b3#b0feb4756633dc23be22be696ebbe13ece81d2b3" }
+dependencies = [
+    { name = "awkward" },
+    { name = "numpy" },
+    { name = "typer" },
+]
+
+[[package]]
 name = "gitdb"
 version = "4.0.12"
 source = { registry = "https://pypi.org/simple" }
@@ -723,8 +768,14 @@ cpu = [
 fp8 = [
     { name = "torchao" },
 ]
+gigatoken = [
+    { name = "gigatoken" },
+]
 gpu = [
     { name = "torch", version = "2.11.0+cu128", source = { registry = "https://download.pytorch.org/whl/cu128" } },
+]
+rust-bpe = [
+    { name = "gpt-lab-rust-bpe" },
 ]
 rust-dataloader = [
     { name = "gpt-lab-rust-packer" },
@@ -747,6 +798,8 @@ rust-dataloader = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = "==4.8.4" },
+    { name = "gigatoken", marker = "extra == 'gigatoken'", git = "https://github.com/art-test-stack/gigatoken.git?rev=b0feb4756633dc23be22be696ebbe13ece81d2b3" },
+    { name = "gpt-lab-rust-bpe", marker = "extra == 'rust-bpe'", directory = "packages/rust-bpe" },
     { name = "gpt-lab-rust-packer", marker = "extra == 'rust-dataloader'", directory = "packages/rust-dataloader" },
     { name = "gradio", specifier = "==3.18.0" },
     { name = "jinja2", specifier = "==3.1.6" },
@@ -770,7 +823,7 @@ requires-dist = [
     { name = "uvicorn", specifier = "==0.40.0" },
     { name = "wandb", specifier = "==0.25.1" },
 ]
-provides-extras = ["cpu", "gpu", "fp8", "rust-dataloader"]
+provides-extras = ["gigatoken", "rust-bpe", "cpu", "gpu", "fp8", "rust-dataloader"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -783,6 +836,11 @@ notebook = [
     { name = "jupyter", specifier = ">=1.1.1" },
 ]
 rust-dataloader = [{ name = "gpt-lab-rust-packer", directory = "packages/rust-dataloader" }]
+
+[[package]]
+name = "gpt-lab-rust-bpe"
+version = "0.1.0"
+source = { directory = "packages/rust-bpe" }
 
 [[package]]
 name = "gpt-lab-rust-packer"

@@ -40,20 +40,7 @@ no data. Hyphenated and underscore options work (`--batch-size`/`--batch_size`);
 
 ## Tokenizer scaling
 
-```bash
-uv run --locked --extra cpu python -m experiments.tokenizer_scaling \
-  --num-procs 2 --vocab-sizes 20000,50000 --pat-strs gpt2,cl100k_base \
-  --corpus-sizes-gb 0.1,0.5 --write-corpus --result-dir ./scaling-results
-```
-
-Downloads training/evaluation data and baselines. New sweeps require
-`--corpus-sizes-gb` (GiB). `--resume --result-dir ./scaling-results` restores saved
-sweep settings and skips completed `.pkl` results; otherwise existing results are
-backed up to a numbered sibling. `--corpus-dir` overrides
-`<cache>/data/corpus/<result-directory-name>`, where the cache root is
-`GPTLAB_CACHE_DIR` (default: `~/.cache/gpt_lab`). `--compare-truncated-baselines`
-enables comparison; `--board` is unused. Training/evaluation sources may overlap;
-check before claiming held-out performance.
+See the [tokenizer scaling guide](20261220-tokenizer-scaling/README.md) for Gigatoken, Hugging Face, Python BPE and disk-backed Rust BPE sweeps.
 
 ## Checks
 

@@ -40,6 +40,8 @@ repository = "https://github.com/art-test-stack/gpt-lab"
 gpt-lab = "gpt_lab.cli:main"
 
 [project.optional-dependencies]
+gigatoken = ["gigatoken==0.11.0"]
+rust-bpe = ["gpt-lab-rust-bpe==0.1.0"]
 cpu = [
     "torch==2.11.0",
 ]
@@ -98,6 +100,8 @@ conflicts = [
 ]
 
 [tool.uv.sources]
+gigatoken = { git = "https://github.com/art-test-stack/gigatoken.git", rev = "b0feb4756633dc23be22be696ebbe13ece81d2b3" }
+gpt-lab-rust-bpe = { path = "packages/rust-bpe" }
 gpt-lab-rust-packer = { path = "packages/rust-dataloader" }
 torch = [
     { index = "pytorch-cpu", extra = "cpu" },

@@ -144,13 +144,16 @@ def train_huggingface_from_iterator(text_iterator: Iterable[str], config: Tokeni
 
     merges = json.loads(tknzr.to_str())["model"]["merges"]
 
-    def merge_to_bytes(merge):
-        left, right = merge
-        left = left.replace("Ġ", " ")
-        right = right.replace("Ġ", " ")
-        return left.encode("utf-8") + right.encode("utf-8")
-
-    mergeable_ranks = {merge_to_bytes(merge): rank + 256 for rank, merge in enumerate(merges)}
+    # ByteLevel maps non-printable bytes to consecutive code points from U+0100.
+    # Invert symbols before joining, since individual tokens may be partial UTF-8.
+    visible = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    byte_for = {chr(i): i for i in visible}
+    hidden = (i for i in range(256) if i not in visible)
+    byte_for.update({chr(256 + index): i for index, i in enumerate(hidden)})
+    mergeable_ranks = {
+        bytes(byte_for[c] for c in left + right): rank
+        for rank, (left, right) in enumerate(merges, start=256)
+    }
     # Add single-byte tokens
     mergeable_ranks.update({bytes([i]): i for i in range(256) if bytes([i]) not in mergeable_ranks})
     return mergeable_ranks
