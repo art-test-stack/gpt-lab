@@ -8,15 +8,18 @@ from unittest.mock import MagicMock, Mock
 import pytest
 
 
-@pytest.mark.parametrize('module_name', ['dataloaders', 'tokenizer_scaling'])
+SCALING_MODULE = 'experiments.20261220-tokenizer-scaling.tokenizer_scaling'
+
+
+@pytest.mark.parametrize('module_name', ['experiments.dataloaders', SCALING_MODULE])
 def test_standalone_entry_point(module_name, monkeypatch, capsys):
-    module = importlib.import_module(f'experiments.{module_name}')
+    module = importlib.import_module(module_name)
     execute = Mock()
     monkeypatch.setattr(module, 'run', execute)
     with pytest.raises(SystemExit) as error:
         module.main(['--help'])
     assert error.value.code == 0
-    assert f'python -m experiments.{module_name}' in capsys.readouterr().out
+    assert f'python -m {module_name}' in capsys.readouterr().out
     execute.assert_not_called()
     assert module.main([]) == 0
     assert vars(execute.call_args.args[0]) == vars(module.build_parser().parse_args([]))
@@ -24,7 +27,7 @@ def test_standalone_entry_point(module_name, monkeypatch, capsys):
 
 def test_experiment_defaults(monkeypatch, tmp_path):
     from experiments.dataloaders import build_parser as dataloader_parser
-    scaling = importlib.import_module('experiments.tokenizer_scaling')
+    scaling = importlib.import_module(SCALING_MODULE)
     monkeypatch.setenv('GPTLAB_CACHE_DIR', str(tmp_path / 'cache'))
     bench = dataloader_parser().parse_args([])
     assert (bench.mode, bench.loader, bench.batch_size, bench.seq_len, bench.num_batches, bench.buffer_size, bench.num_docs, bench.device, bench.bos_id) == ('synthetic', 'all', 8, 2048, 20, 1000, 20000, 'cpu', 1)
@@ -65,7 +68,7 @@ def test_scaling_resume_metadata_and_no_import_downloads(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, 'regex', SimpleNamespace())
     monkeypatch.setitem(sys.modules, 'tqdm', SimpleNamespace(tqdm=lambda iterable, **kwargs: iterable))
     monkeypatch.setitem(sys.modules, 'requests', SimpleNamespace(get=Mock(side_effect=AssertionError('network access'))))
-    name = 'experiments.tokenizer_scaling'
+    name = SCALING_MODULE
     # Remove afterwards so mocked imports cannot leak into the existing suite.
     monkeypatch.delitem(sys.modules, name, raising=False)
     module = importlib.import_module(name)
@@ -112,7 +115,7 @@ def test_experiment_resume_forwards_saved_corpus_and_process_cap(tmp_path, monke
     pool = MagicMock()
     pool.return_value.__enter__.return_value = executor
     monkeypatch.setattr(concurrent.futures, 'ProcessPoolExecutor', pool)
-    module_name = 'experiments.tokenizer_scaling'
+    module_name = SCALING_MODULE
     monkeypatch.delitem(sys.modules, module_name, raising=False)
     module = importlib.import_module(module_name)
     try:
@@ -143,7 +146,7 @@ def test_parquet_scaling_runner_and_resume(tmp_path, monkeypatch):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    scaling = importlib.import_module("experiments.tokenizer_scaling")
+    scaling = importlib.import_module(SCALING_MODULE)
     assert scaling.build_parser().parse_args([]).trainer == "huggingface"
     path = tmp_path / "input.parquet"
     pq.write_table(pa.table({"text": ["aaaa", "éé"]}), path)
@@ -168,7 +171,7 @@ def test_parquet_scaling_runner_and_resume(tmp_path, monkeypatch):
 
 
 def test_scaling_refuses_legacy_resume(tmp_path):
-    scaling = importlib.import_module("experiments.tokenizer_scaling")
+    scaling = importlib.import_module(SCALING_MODULE)
     metadata = tmp_path / "meta.json"
     metadata.write_text('{"corpus_sizes_gb":"1"}')
     args = scaling.build_parser().parse_args(["--resume", "--result-dir", str(tmp_path)])
@@ -178,7 +181,7 @@ def test_scaling_refuses_legacy_resume(tmp_path):
 
 
 def test_scaling_metrics_use_corpus_totals(monkeypatch):
-    scaling = importlib.import_module("experiments.tokenizer_scaling")
+    scaling = importlib.import_module(SCALING_MODULE)
     monkeypatch.setattr(scaling, "eval_sets", [{"metricname": "sample"}])
     corpus = SimpleNamespace(iterator=lambda: iter(["éé", "a", " "]))
     monkeypatch.setattr(scaling, "get_eval_corpus", lambda _: corpus)
