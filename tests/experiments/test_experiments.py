@@ -120,10 +120,10 @@ def test_experiment_resume_forwards_saved_corpus_and_process_cap(tmp_path, monke
         result_dir.mkdir()
         corpus_dir = tmp_path / 'chosen-corpus'
         corpus_dir.mkdir()
-        meta = dict(corpus_dir=str(corpus_dir), corpus_sizes_gb='0.01', vocab_sizes='512',
+        meta = dict(metrics_version=module.METRICS_VERSION, corpus_dir=str(corpus_dir), corpus_sizes_gb='0.01', vocab_sizes='512',
                     pat_strs='gpt2', baselines='gpt2', num_procs=None, seed=123)
         (result_dir / 'meta.json').write_text(json.dumps(meta))
-        module.store_single_result({'baseline': 'gpt2'}, result_dir / 'gpt2.pkl')
+        module.store_single_result({'baseline': 'gpt2', 'metrics_version': module.METRICS_VERSION}, result_dir / 'gpt2.pkl')
         args = module.build_parser().parse_args(['--resume'])
         args.result_dir = str(result_dir)
         module.run(args)
@@ -156,8 +156,38 @@ def test_parquet_scaling_runner_and_resume(tmp_path, monkeypatch):
         "--corpus-sizes-gb", f"{4 / 2**30},{8 / 2**30}",
     ])
     runs = [pickle.loads(p.read_bytes()) for p in output.glob("*-bpe-*.pkl")]
+    assert all(run["metrics_version"] == 2 for run in runs)
     assert sorted((run["nb_bytes_trained"], run["vocab_size"]) for run in runs) == [
         (4, 258), (4, 259), (8, 258), (8, 259)
     ]
     monkeypatch.setattr(scaling, "run_tokenizer_experiment", Mock(side_effect=AssertionError))
     scaling.main(["--resume", "--result-dir", str(output)])
+    scaling.store_single_result({"baseline": "gpt2"}, output / "gpt2.pkl")
+    with pytest.raises(ValueError, match="Incompatible metrics"):
+        scaling.run(scaling.build_parser().parse_args(["--resume", "--result-dir", str(output)]))
+
+
+def test_scaling_refuses_legacy_resume(tmp_path):
+    scaling = importlib.import_module("experiments.tokenizer_scaling")
+    metadata = tmp_path / "meta.json"
+    metadata.write_text('{"corpus_sizes_gb":"1"}')
+    args = scaling.build_parser().parse_args(["--resume", "--result-dir", str(tmp_path)])
+    with pytest.raises(ValueError, match="fresh --result-dir"):
+        scaling.run(args)
+    assert metadata.read_text() == '{"corpus_sizes_gb":"1"}'
+
+
+def test_scaling_metrics_use_corpus_totals(monkeypatch):
+    scaling = importlib.import_module("experiments.tokenizer_scaling")
+    monkeypatch.setattr(scaling, "eval_sets", [{"metricname": "sample"}])
+    corpus = SimpleNamespace(iterator=lambda: iter(["éé", "a", " "]))
+    monkeypatch.setattr(scaling, "get_eval_corpus", lambda _: corpus)
+    tokenizer = SimpleNamespace(encode=lambda text, **kw: list(text.encode()), decode=lambda ids: bytes(ids).decode())
+    metrics = scaling.eval_tokenizer(tokenizer)["sample"]
+    assert metrics["accuracy"] == 1
+    assert metrics["tokens_per_bytes"] == 1
+    assert metrics["nb_char_by_token_avg"] == 3 / 5
+    assert metrics["compression_ratio"] == 5 / 3
+    assert metrics["renyi_entropy"] > 0
+    assert 0 < metrics["entropy_efficiency"] < 1
+    assert scaling.entropy_efficiency({1: 5}) == 0

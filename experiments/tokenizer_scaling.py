@@ -84,6 +84,7 @@ import regex as re
 import logging
 logger = logging.getLogger(__name__)
 
+METRICS_VERSION = 2
 _BASELINES = ["gpt2", "cl100k_base", "o200k_base"]
 
 byte_per_doc = lambda max_byte: max(1, max_byte // 10_000) # Default to 1000 documents if not specified, adjust as needed
@@ -102,19 +103,25 @@ def run(args):
     if args.resume and meta_path.exists():
         with meta_path.open() as handle:
             meta = json.load(handle)
+        if meta.get("metrics_version") != METRICS_VERSION:
+            raise ValueError("Incompatible evaluation metrics. Start a fresh --result-dir without --resume.")
+    elif args.resume and any(result_dir.glob("*.pkl")):
+        raise ValueError("Missing sweep metadata. Start a fresh --result-dir without --resume.")
     else:
         meta = {key: getattr(args, key) for key in (
             'seed', 'baselines', 'num_procs', 'vocab_sizes', 'pat_strs',
             'write_corpus', 'corpus_sizes_gb', 'compare_truncated_baselines',
             'corpus_temperature_alpha', 'corpus_dir', 'trainer',
         )}
+        meta["metrics_version"] = METRICS_VERSION
     validate_settings(meta)
     use_bpe = meta.get("trainer") == "bpe"
     if use_bpe:
-        path = Path(meta["corpus_dir"])
+        path = Path(meta["corpus_dir"]).resolve()
+        meta["corpus_dir"] = str(path)
         if not (path.is_file() or any(path.glob("*.parquet"))):
             raise FileNotFoundError(f"No Parquet inputs at {path}")
-        if path.resolve().is_relative_to(result_dir.resolve()):
+        if path.is_relative_to(result_dir.resolve()):
             raise ValueError("Keep the Parquet corpus outside the result directory")
     prepare_result_dir(result_dir, resume=args.resume)
     exp_name = result_dir.stem
@@ -130,13 +137,14 @@ def run(args):
     corpus_sizes = [int(float(s) * 1024 * 1024 * 1024) for s in meta.get("corpus_sizes_gb", None).split(",")] if meta.get("corpus_sizes_gb") else None
     baselines = [ b.strip() for b in meta.get("baselines", ",".join(_BASELINES)).split(",") if b.strip() in _BASELINES ] if meta.get("baselines") else _BASELINES
 
-    result_paths = load_all_result_paths(result_dir) if result_dir.exists() else []
+    result_paths = load_all_result_paths(result_dir, metrics_version=METRICS_VERSION)
 
     for baseline in baselines:
         if baseline not in result_paths:
             enc = Tokenizer.from_pretrained(baseline, source="tiktoken")
             evaluation = eval_tokenizer(enc)
             result = dict(
+                metrics_version=METRICS_VERSION,
                 vocab_size=enc.n_vocab,
                 pattern=baseline,
                 max_chars=None,
@@ -234,7 +242,7 @@ def run(args):
     log0(f"Total time for all runs: {total_time/3600:.2f} hours.", logger=logger)
     log0(f"All runs completed. Results stored in {result_dir}.", logger=logger)
 
-def load_all_result_paths(result_dir: Path) -> List[str]:
+def load_all_result_paths(result_dir: Path, metrics_version=None) -> List[str]:
     result_paths = []
     for path in result_dir.glob("*.pkl"):
         with open(path, "rb") as f:
@@ -242,6 +250,8 @@ def load_all_result_paths(result_dir: Path) -> List[str]:
                 # check if the file is empty or corrupted
                 result = pickle.load(f)
                 if result is not None:
+                    if metrics_version is not None and result.get("metrics_version") != metrics_version:
+                        raise ValueError(f"Incompatible metrics in {path}. Start a fresh --result-dir.")
                     result_paths.append(path.stem)
             except EOFError:
                 continue
@@ -297,7 +307,7 @@ def entropy_efficiency(counter, alpha=2.5, eps=1e-12):
     is not capturing enough diversity.
     """
     vocab_size = len(counter)
-    if vocab_size == 0:
+    if vocab_size <= 1:
         return 0.0
     renyi_ent = renyi_entropy(counter, alpha=alpha, eps=eps)
     return renyi_ent / math.log(vocab_size)
@@ -318,56 +328,37 @@ def get_eval_corpus(eval_set):
 
 def eval_tokenizer(tokenizer):
     results = {}
-    _counter = Counter()
-    _token_len_cache = {}
-    for tok in tokenizer.mergeable_ranks.values():
-        _token_len_cache[tok] = len(
-            tokenizer.decode_single_token_bytes(tok)
-        )
     for eval_set in eval_sets:
-        metrics = dict()
-        _counter = Counter()
-        len_tokens = 0
-        len_chars = 0
-        len_bytes = 0
+        counts = Counter()
+        documents = correct = chars = nbytes = 0
         corpus = get_eval_corpus(eval_set).iterator()
-        t0 = time.time()
+        start = time.perf_counter()
         for text in corpus:
             if not text.strip():
                 continue
-            tokens = tokenizer.encode(text, disallowed_special=())
-            len_tokens += len(tokens)
-            len_chars += len(text)
-            len_bytes += len(text.encode("utf-8"))
-            decoded = tokenizer.decode(tokens)
-            acc = decoded == text
-            compression_ratio = len(tokens) / len(text) if len(text) > 0 else 0
-            tokens_per_bytes = len(tokens) / len_bytes
-            # maybe optimized
-            char_by_token = [_token_len_cache[tok] for tok in tokens]
-            char_by_token_avg = sum(char_by_token) / len(char_by_token) if len(char_by_token) > 0 else 0
-            for key, value in [
-                ("accuracy", acc),
-                ("compression_ratio", compression_ratio),
-                ("tokens_per_bytes", tokens_per_bytes),
-                ("nb_char_by_token_avg", char_by_token_avg)
-                ]:
-                if key not in metrics:
-                    metrics[key] = []
-                metrics[key].append(value)
-        t1 = time.time()
-        res = {key: sum(values) / len(values) for key, values in metrics.items()}
-        # both are useless actually as we store the counter and can compute any metric we want from it,
-        # but let's keep them for now as they are easy to compute and can be a quick proxy
-        res["renyi_entropy"] = renyi_entropy(_counter)
-        res["entropy_efficiency"] = entropy_efficiency(_counter)
-        res["nb_tokens"] = len_tokens
-        res["nb_chars"] = len_chars
-        res["nb_bytes"] = len_bytes
-        # NOTE: probably too heavy to store the counter for all the runs
-        # res["token_counter"] = counter
-        res["eval_time"] = t1 - t0
-        results[eval_set["metricname"]] = res
+            ids = tokenizer.encode(text, disallowed_special=())
+            counts.update(ids)
+            documents += 1
+            correct += tokenizer.decode(ids) == text
+            chars += len(text)
+            nbytes += len(text.encode("utf-8"))
+
+        elapsed = time.perf_counter() - start
+        tokens = counts.total()
+        if not tokens:
+            raise ValueError(f"No tokens to evaluate for {eval_set['metricname']}")
+        results[eval_set["metricname"]] = {
+            "accuracy": correct / documents,
+            "compression_ratio": tokens / chars,
+            "tokens_per_bytes": tokens / nbytes,
+            "nb_char_by_token_avg": chars / tokens,
+            "renyi_entropy": renyi_entropy(counts),
+            "entropy_efficiency": entropy_efficiency(counts),
+            "nb_tokens": tokens,
+            "nb_chars": chars,
+            "nb_bytes": nbytes,
+            "eval_time": elapsed,
+        }
     return results
 
 def compare_with_truncated_baselines(target_vocab_size):
@@ -450,6 +441,7 @@ def run_tokenizer_experiment(task):
         "config": str(config),
         "training_time": t1 - t0,
         "trainer": trainer,
+        "metrics_version": METRICS_VERSION,
     }
 
     for text in documents():

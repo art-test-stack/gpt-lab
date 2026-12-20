@@ -55,6 +55,14 @@ backed up to a numbered sibling. `--corpus-dir` overrides
 enables comparison; `--board` is unused. Training/evaluation sources may overlap;
 check before claiming held-out performance.
 
+Metrics version 2 uses whole-corpus tokens per UTF-8 byte, tokens per
+character (`compression_ratio`), characters per token and Rényi entropy from
+observed token frequencies. Efficiency divides entropy by the natural log of
+the number of observed token types and is zero for a single type.
+Accuracy is the fraction of nonblank documents that round-trip exactly.
+Legacy metrics cannot be resumed. Start a fresh result directory and rerun
+both baselines and trained tokenizers.
+
 ### Python BPE reference on local Parquet
 
 To opt in to Python BPE, run a small sweep first. Hugging Face remains the
