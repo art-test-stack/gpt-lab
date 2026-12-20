@@ -40,7 +40,7 @@ no data. Hyphenated and underscore options work (`--batch-size`/`--batch_size`);
 
 ## Tokenizer scaling
 
-See the [tokenizer scaling guide](20261220-tokenizer-scaling/README.md) for Hugging Face and Python BPE sweeps.
+See the [tokenizer scaling guide](20261220-tokenizer-scaling/README.md) for Gigatoken, Hugging Face, Python BPE and disk-backed Rust BPE sweeps.
 
 ## Checks
 

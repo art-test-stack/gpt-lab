@@ -498,7 +498,7 @@ Training time benchmarks for different implementations and configurations. All t
 
 The tokenizer scaling experiment compares ByteLevel BPE tokenizers across corpus sizes, vocabulary sizes, and split patterns to explore their impact on tokenization quality and efficiency.
 
-To experiment yourself tokenizer scaling, you can run the following command from the root directory of the repo:
+Gigatoken is the default for [local Parquet sweeps](experiments/20261220-tokenizer-scaling/README.md). To generate a text corpus and train with Hugging Face, run this from the repository root.
 
 ```bash
 uv run --extra cpu python -m experiments.20261220-tokenizer-scaling.tokenizer_scaling \
@@ -506,7 +506,7 @@ uv run --extra cpu python -m experiments.20261220-tokenizer-scaling.tokenizer_sc
     --num-procs 16 \
     --vocab-sizes 20000,50000,100000 \
     --pat-strs gpt2,cl100k_base \
-    --write-corpus \
+    --trainer huggingface --write-corpus \
     --corpus-sizes-gb 10,50,100,500,1000,5000,10000 
 ```
 

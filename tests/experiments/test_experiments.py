@@ -141,7 +141,7 @@ def test_experiment_resume_forwards_saved_corpus_and_process_cap(tmp_path, monke
         sys.modules.pop(module_name, None)
 
 
-@pytest.mark.parametrize("trainer", ["bpe", "rbpe"])
+@pytest.mark.parametrize("trainer", ["gigatoken", "bpe", "rbpe"])
 def test_parquet_scaling_runner_and_resume(tmp_path, monkeypatch, trainer):
     import json
     import pickle
@@ -149,17 +149,20 @@ def test_parquet_scaling_runner_and_resume(tmp_path, monkeypatch, trainer):
     import pyarrow.parquet as pq
 
     scaling = importlib.import_module(SCALING_MODULE)
+    if trainer == "gigatoken":
+        pytest.importorskip("gigatoken")
     if trainer == "rbpe":
         pytest.importorskip("gpt_lab_rust_bpe")
     defaults = scaling.build_parser().parse_args([])
-    assert (defaults.trainer, defaults.cache_mib) == ("huggingface", 256)
+    assert (defaults.trainer, defaults.cache_mib) == ("gigatoken", 256)
     path = tmp_path / "input.parquet"
     pq.write_table(pa.table({"text": ["aaaa", "éé"]}), path)
     output = tmp_path / "results"
     monkeypatch.setattr(scaling.Tokenizer, "from_pretrained", Mock(return_value=SimpleNamespace(n_vocab=123)))
     monkeypatch.setattr(scaling, "eval_tokenizer", Mock(return_value={}))
     scaling.main([
-        "--trainer", trainer, "--corpus-dir", str(path), "--baselines", "gpt2",
+        *([] if trainer == "gigatoken" else ["--trainer", trainer]),
+        "--corpus-dir", str(path), "--baselines", "gpt2",
         "--result-dir", str(output), "--vocab-sizes", "258,259",
         "--corpus-sizes-gb", f"{4 / 2**30},{8 / 2**30}",
         *(["--cache-mib", "4"] if trainer == "rbpe" else []),

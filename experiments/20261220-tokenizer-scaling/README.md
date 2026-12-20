@@ -1,10 +1,39 @@
 # Tokenizer scaling
 
-Run these commands from the repository root.
+## Gigatoken on local Parquet
+
+New sweeps default to Gigatoken. Run from the repository root with Python 3.12
+and a nightly Rust toolchain for the first build. The optional `gigatoken` extra
+pins [the fork](https://github.com/art-test-stack/gigatoken/commit/b0feb4756633dc23be22be696ebbe13ece81d2b3).
+Normal installs do not build it.
+
+```bash
+RAYON_NUM_THREADS=4 uv run --locked --extra cpu --extra gigatoken --no-group rust-dataloader \
+  python -m experiments.20261220-tokenizer-scaling.tokenizer_scaling \
+  --corpus-dir ./shards --vocab-sizes 20000,50000 --pat-strs gpt2,cl100k_base \
+  --corpus-sizes-gb 0.1,0.5 --result-dir ./parquet-results
+```
+
+Supply one Parquet file or a directory of lexically sorted `*.parquet` files
+with non-null strings in `text`. Keep file and row order stable across runs.
+For each size, Gigatoken reads from the beginning and includes the entire row
+that reaches the UTF-8 byte budget. The runner records the actual size in
+`nb_bytes_trained`. Insufficient input fails the fit. Resume with the same
+extra and `--resume --result-dir ./parquet-results` to reuse the saved trainer.
+
+One fit runs at a time. Rust counts selected documents in parallel within
+each batch. Set `RAYON_NUM_THREADS` before launch to control parallelism.
+The global pretoken and pair indexes stay in RAM. The byte budget controls
+training volume, and memory use depends on corpus diversity. A fit fails if
+the selected rows cannot supply enough merges for the vocabulary. For disk-backed
+training use `--trainer rbpe`. Baselines and evaluation require downloads or
+a populated cache.
+
+## Hugging Face with a generated corpus
 
 ```bash
 uv run --locked --extra cpu python -m experiments.20261220-tokenizer-scaling.tokenizer_scaling \
-  --num-procs 2 --vocab-sizes 20000,50000 --pat-strs gpt2,cl100k_base \
+  --trainer huggingface --num-procs 2 --vocab-sizes 20000,50000 --pat-strs gpt2,cl100k_base \
   --corpus-sizes-gb 0.1,0.5 --write-corpus --result-dir ./scaling-results
 ```
 
@@ -27,8 +56,7 @@ both baselines and trained tokenizers.
 
 ## Python BPE reference on local Parquet
 
-To opt in to Python BPE, run a small sweep first. Hugging Face remains the
-default. Baselines and evaluation still require downloads or a populated cache.
+To opt in to Python BPE, run a small sweep first. Baselines and evaluation still require downloads or a populated cache.
 
 ```bash
 uv run --locked --extra cpu python -m experiments.20261220-tokenizer-scaling.tokenizer_scaling \
@@ -100,7 +128,7 @@ fits. Interrupted fits rebuild the temporary index.
 ### Gigatoken comparison
 
 Run each command in a fresh process on the same local text-only Parquet file.
-Gigatoken is an optional benchmark dependency.
+These historical measurements use upstream Gigatoken 0.11.0 without a byte limit. The sweep uses the pinned fork.
 
 ```bash
 RAYON_NUM_THREADS=1 uv run --locked --extra cpu --no-group rust-dataloader \
