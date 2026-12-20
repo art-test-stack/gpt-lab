@@ -281,43 +281,19 @@ class Tokenizer(_BaseTokenizer):
         ):
         special_tokens = config.special_tokens.list()
         vocab_size_no_special = config.vocab_size - len(special_tokens)
-        # TODO: make the other tokenizers for comparison; lines +1 and +2 below are temporary
         tp_trainer = config.trainer 
         if tp_trainer is None:
             log_error("TokenizerConfig.trainer is not set. Please set the trainer explicitly in TokenizerConfig.", logger=logger, error_type=UserWarning)
-        if tp_trainer.source != "huggingface":
-            msg = f"Training tokenizer with trainer {tp_trainer.source!r} is not implemented yet. Please use 'huggingface' trainer for now."
-            log_error(msg, error_type=NotImplementedError, logger=logger)
-        # TODO: make pretokenizer here -> options: 1. gpt2, 2. custom
-        if tp_trainer.source == "tiktoken":
-            from tiktoken._educational import bpe_train
-            log0("Training tokenizer with tiktoken is a TODO for future improvement.", level="warning", logger=logger)
-            # TODO: WIP, not tested yet
-            mergeable_ranks = bpe_train(data=text_iterator, vocab_size=vocab_size_no_special, pat_str=config.pat_str)
-        elif tp_trainer.source == "huggingface":
-            # Delegate HuggingFace training logic to tokenizer.hf module
+        if tp_trainer.source == "huggingface":
             mergeable_ranks = train_huggingface_from_iterator(text_iterator, config)
-
-        # TODO: add other trainer options (bpe, rust bpe, fast bpe...)
-        # The following options are placeholders for future impl.
-        elif tp_trainer.source in ["bpe", "fbpe", "rbpe"]:
-            raise NotImplementedError(f"Tokenizer training mode {tp_trainer.source!r} is not yet implemented. Please use 'huggingface' mode.")
         elif tp_trainer.source == "bpe":
-            # naive python implementation of byte-level BPE, not optimized for large corpora, but serves as a reference
-            from gpt_lab.tokenizer.bpe import bpe
-            _, mergeable_ranks = bpe()
-        elif tp_trainer.source == "fbpe":
-            from gpt_lab.tokenizer.bpe import bpe_fast
-            trainer = ...
-        elif tp_trainer.source == "rbpe":
-            from rbpe import bpe
-            ...
-        elif tp_trainer.source == "dummy":
-            log0("Using DummyTokenizer for training, this is not a real tokenizer and should only be used for testing purposes.", level="warning", logger=logger)
-            return cls(DummyTokenizer(config), config)
+            from gpt_lab.tokenizer.parquet_bpe import train_bpe
+
+            mergeable_ranks = train_bpe(
+                text_iterator, config.pat_str, vocab_size_no_special, max(1, tp_trainer.num_proc)
+            )
         else:
-            msg = f"Tokenizer trainer {tp_trainer.source!r} is not supported."
-            log_error(msg, error_type=NotImplementedError, logger=logger)
+            raise NotImplementedError(f"Tokenizer trainer {tp_trainer.source!r} is not supported.")
         tokenizer = cls(
             mergeable_ranks=mergeable_ranks,
             special_tokens=special_tokens,

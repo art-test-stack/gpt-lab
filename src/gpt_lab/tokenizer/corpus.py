@@ -444,3 +444,29 @@ def write_corpus_sample(
                 writer = open_new_shard(shard_index)
     writer.close()
     return total_bytes, total_chars, total_docs, stat_by_source
+
+
+def parquet_prefix(path: Path, max_bytes: int) -> Iterable[str]:
+    """Read whole documents through the first row reaching the UTF-8 byte budget."""
+    import pyarrow.parquet as pq
+
+    paths = [path] if path.is_file() else sorted(path.glob("*.parquet"))
+    if not paths:
+        raise FileNotFoundError(f"No Parquet inputs at {path}")
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    consumed = 0
+    for shard in paths:
+        with pq.ParquetFile(shard) as source:
+            if "text" not in source.schema_arrow.names:
+                raise ValueError(f"{shard} is missing the text column")
+            for batch in source.iter_batches(batch_size=256, columns=["text"], use_threads=False):
+                for value in batch.column(0):
+                    text = value.as_py()
+                    if not isinstance(text, str):
+                        raise ValueError(f"Expected non-null text in {shard}")
+                    consumed += len(text.encode("utf-8"))
+                    yield text
+                    if consumed >= max_bytes:
+                        return
+    raise ValueError(f"Requested {max_bytes} bytes but only {consumed} available at {path}")

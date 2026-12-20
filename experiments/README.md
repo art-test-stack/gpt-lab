@@ -55,6 +55,35 @@ backed up to a numbered sibling. `--corpus-dir` overrides
 enables comparison; `--board` is unused. Training/evaluation sources may overlap;
 check before claiming held-out performance.
 
+### Python BPE reference on local Parquet
+
+For a small offline check, use a file or directory of Parquet shards with a
+non-null string column named `text`. Keep shard names and row order stable.
+The reader includes the entire row reaching each UTF-8 byte budget and raises
+if the input runs out. Append new shards after existing names in lexical order.
+
+```python
+from pathlib import Path
+from gpt_lab.tokenizer import Tokenizer, TokenizerConfig
+from gpt_lab.tokenizer.corpus import parquet_prefix
+from gpt_lab.utils.schemas import TokenizerTrainerConfig
+
+config = TokenizerConfig(
+    pat_str="gpt2", vocab_size=321,
+    trainer=TokenizerTrainerConfig(source="bpe", num_proc=1, to_save=False),
+)
+tokenizer = Tokenizer.train_from_iterator(parquet_prefix(Path("shards"), 2**20), config)
+```
+
+Workers count batches of up to 4 MiB or 8192 rows and spill sorted counts to
+temporary Parquet files. Set `TMPDIR` to a volume with ample free space.
+Individual documents stay intact. Peak memory also depends on row sizes,
+Arrow buffers, worker count and vocabulary. Use one worker initially.
+Each merge scans the distinct weighted pretokens and spills large pair maps.
+Ties favor the lowest pair of token IDs, which can differ from Hugging Face.
+Start with small vocabularies. A 50k vocabulary with one special token requires
+49,743 scans, so large sweeps need further performance work.
+
 ## Checks
 
 ```bash
