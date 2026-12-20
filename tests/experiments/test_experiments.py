@@ -136,3 +136,28 @@ def test_experiment_resume_forwards_saved_corpus_and_process_cap(tmp_path, monke
         assert json.loads((result_dir / 'meta.json').read_text()) == meta
     finally:
         sys.modules.pop(module_name, None)
+
+
+def test_parquet_scaling_runner_and_resume(tmp_path, monkeypatch):
+    import pickle
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    scaling = importlib.import_module("experiments.tokenizer_scaling")
+    assert scaling.build_parser().parse_args([]).trainer == "huggingface"
+    path = tmp_path / "input.parquet"
+    pq.write_table(pa.table({"text": ["aaaa", "éé"]}), path)
+    output = tmp_path / "results"
+    monkeypatch.setattr(scaling.Tokenizer, "from_pretrained", Mock(return_value=SimpleNamespace(n_vocab=123)))
+    monkeypatch.setattr(scaling, "eval_tokenizer", Mock(return_value={}))
+    scaling.main([
+        "--trainer", "bpe", "--corpus-dir", str(path), "--baselines", "gpt2",
+        "--result-dir", str(output), "--vocab-sizes", "258,259",
+        "--corpus-sizes-gb", f"{4 / 2**30},{8 / 2**30}",
+    ])
+    runs = [pickle.loads(p.read_bytes()) for p in output.glob("*-bpe-*.pkl")]
+    assert sorted((run["nb_bytes_trained"], run["vocab_size"]) for run in runs) == [
+        (4, 258), (4, 259), (8, 258), (8, 259)
+    ]
+    monkeypatch.setattr(scaling, "run_tokenizer_experiment", Mock(side_effect=AssertionError))
+    scaling.main(["--resume", "--result-dir", str(output)])

@@ -106,9 +106,16 @@ def run(args):
         meta = {key: getattr(args, key) for key in (
             'seed', 'baselines', 'num_procs', 'vocab_sizes', 'pat_strs',
             'write_corpus', 'corpus_sizes_gb', 'compare_truncated_baselines',
-            'corpus_temperature_alpha', 'corpus_dir',
+            'corpus_temperature_alpha', 'corpus_dir', 'trainer',
         )}
     validate_settings(meta)
+    use_bpe = meta.get("trainer") == "bpe"
+    if use_bpe:
+        path = Path(meta["corpus_dir"])
+        if not (path.is_file() or any(path.glob("*.parquet"))):
+            raise FileNotFoundError(f"No Parquet inputs at {path}")
+        if path.resolve().is_relative_to(result_dir.resolve()):
+            raise ValueError("Keep the Parquet corpus outside the result directory")
     prepare_result_dir(result_dir, resume=args.resume)
     exp_name = result_dir.stem
     if not meta_path.exists():
@@ -116,7 +123,7 @@ def run(args):
             json.dump(meta, handle, indent=4)
 
     # Solve args and configurations
-    num_procs = min(os.cpu_count() or 1, 32) if meta.get("num_procs") is None else meta["num_procs"]
+    num_procs = meta.get("num_procs") or (1 if use_bpe else min(os.cpu_count() or 1, 32))
 
     vocab_sizes = [int(v) for v in meta.get("vocab_sizes", "50_000, 70_000, 100_000, 200_000").split(",")]
     patterns = { f"pat_str-{s.strip()}": PAT_STR.get(s.strip()) for s in meta.get("pat_strs", "gpt2").split(",") if s.strip() in PAT_STR } if meta.get("pat_strs") else {"pat_str-gpt2": PAT_STR["gpt2"]}
@@ -142,13 +149,16 @@ def run(args):
             store_single_result(result, result_dir / f"{baseline}.pkl")
 
 
-    tokenizer_name = lambda vocab_size, max_char, p_str_name: f"{exp_name}-{int(vocab_size//1000)}k_maxchar-{max_char//1e6:.1f}M_pattern-{p_str_name}"
+    def tokenizer_name(vocab_size, budget, p_str_name):
+        if use_bpe:
+            return f"{exp_name}-bpe-{vocab_size}-{budget}bytes-{p_str_name}"
+        return f"{exp_name}-{int(vocab_size//1000)}k_maxchar-{budget//1e6:.1f}M_pattern-{p_str_name}"
 
     log0(f"Using {num_procs} processes for tokenizer training.")
     corpus_path = Path(meta["corpus_dir"]) if meta.get("corpus_dir") else DATA_DIR / "corpus" / exp_name
     corpus_bytemax = max(corpus_sizes)
 
-    if args.write_corpus:
+    if args.write_corpus and not use_bpe:
         log0(f"Writing corpus to {corpus_path} with max bytes {corpus_bytemax:,}...", logger=logger)
         corpus = TokenizerCorpus.write_from_sources(
             corpus_dir=corpus_path,
@@ -159,7 +169,7 @@ def run(args):
         )
         log0(f"Corpus written to {corpus_path}. Size: {sum(c.stat().st_size / 1e6 for c in corpus_path.glob('*.txt')):.2f} MB", logger=logger)
 
-    if not args.write_corpus:
+    if not args.write_corpus and not use_bpe:
         log0(f"Using existing corpus at {corpus_path} with max bytes {corpus_bytemax:,} for tokenizer training.", logger=logger)
         if not corpus_path.exists():
             raise FileNotFoundError(f"Corpus path {corpus_path} does not exist. Please run the script with --write-corpus flag to create the corpus before training tokenizers.")
@@ -188,6 +198,12 @@ def run(args):
                         meta,
                     )
                 )
+
+    if use_bpe:
+        # Parallelize counting within a single fit. Never launch competing trainers.
+        for task in tqdm(tasks, desc="Tokenizer experiments"):
+            store_single_result(run_tokenizer_experiment(task), result_dir / f"{task[0]}.pkl")
+        return
 
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -389,13 +405,23 @@ def run_tokenizer_experiment(task):
         corpus_bytemax,
         meta
     ) = task
-    num_procs = 1  # IMPORTANT: avoid nested parallelism
-    corpus = TokenizerCorpus.from_path(corpus_path)
+    trainer = meta.get("trainer", "huggingface")
+    if trainer == "bpe":
+        from gpt_lab.tokenizer.corpus import parquet_prefix
+
+        def documents():
+            return parquet_prefix(corpus_path, max_bytes)
+    else:
+        corpus = TokenizerCorpus.from_path(corpus_path)
+
+        def documents():
+            return corpus.iterator(max_bytes=max_bytes)
+
     trainer_config = TokenizerTrainerConfig(
         max_bytes=max_bytes,
         bytes_per_doc=max(1, max_bytes // 20_000),
-        num_proc=num_procs,
-        source="huggingface",
+        num_proc=(meta.get("num_procs") or 1) if trainer == "bpe" else 1,
+        source=trainer,
         dircorpus=corpus_path, # TODO: add CorpusConfig instead
         show_progress=False,
         to_save=False,
@@ -404,14 +430,14 @@ def run_tokenizer_experiment(task):
         name=name,
         vocab_size=vocab_size,
         pat_str=p_str,
-        source="huggingface", # this is quite dummy
+        source="tiktoken" if trainer == "bpe" else "huggingface",
         save_token_bytes=False, # we will compute token bytes on the fly without saving to disk to avoid IO overhead, adjust as needed based on your use case and whether you want to inspect the token bytes files
         # special_tokens=SpecialTokens(), # using default special tokens, adjust as needed
         trainer=trainer_config,
     )
     t0 = time.time()
     tokenizer = Tokenizer.train_from_iterator(
-        text_iterator=corpus.iterator(max_bytes=max_bytes),
+        text_iterator=documents(),
         config=config,
     )
     t1 = time.time()
@@ -423,16 +449,20 @@ def run_tokenizer_experiment(task):
         "tokenizer_name": name,
         "config": str(config),
         "training_time": t1 - t0,
-        "corpus_size_gb": sum(path.stat().st_size for path in corpus.shard_paths()) / 1e9,
+        "trainer": trainer,
     }
 
-    for text in corpus.iterator(max_bytes=max_bytes):
+    for text in documents():
         result["nb_chars_trained"] = result.get("nb_chars_trained", 0) + len(text)
         result["nb_words_trained"] = result.get("nb_words_trained", 0) + len(text.split())
         result["nb_bytes_trained"] = result.get("nb_bytes_trained", 0) + len(text.encode("utf-8"))
         result["nb_subwords_trained"] = result.get("nb_subwords_trained", 0) + len(re.findall(config.pat_str, text))
         result["nb_tokens_trained"] = result.get("nb_tokens_trained", 0) + len(tokenizer.encode(text, disallowed_special=()))
 
+    if trainer == "bpe":
+        result["corpus_size_gb"] = result["nb_bytes_trained"] / 1e9
+    else:
+        result["corpus_size_gb"] = sum(path.stat().st_size for path in corpus.shard_paths()) / 1e9
     result["evaluation"] = eval_tokenizer(tokenizer)
     if meta.get("compare_truncated_baselines"):
         result["truncated_baselines"] = compare_with_truncated_baselines(vocab_size)
@@ -515,6 +545,8 @@ for ds_name, ds_config in eval_configs.items():
 
 
 def validate_settings(meta):
+    if meta.get("trainer") == "bpe" and (not meta.get("corpus_dir") or meta.get("write_corpus")):
+        raise ValueError("--trainer bpe requires an existing Parquet --corpus-dir without --write-corpus")
     sizes = meta.get('corpus_sizes_gb')
     if not sizes:
         raise ValueError('--corpus-sizes-gb is required for a new experiment (or in saved resume metadata); no automatic range is implemented')
@@ -555,7 +587,9 @@ def build_parser():
         description='Sweep tokenizer corpus sizes, vocabulary sizes, and split patterns.',
     )
     parser.add_argument('--seed', type=int, default=42, help='Random seed for reproducibility. Default is 42.')
-    parser.add_argument('--num-procs', type=positive_int, default=None, help='Number of processes to use for tokenizer training. Defaults to the number of CPU cores available, capped at 32 to avoid overloading the system.')
+    parser.add_argument('--trainer', choices=['huggingface', 'bpe'], default='huggingface',
+                        help='Use bpe for the Python reference on a local Parquet file or directory.')
+    parser.add_argument('--num-procs', type=positive_int, default=None, help='Counting workers for bpe (default 1), or concurrent Hugging Face fits (default up to 32 CPUs).')
     parser.add_argument('--baselines', type=str, default=','.join(_BASELINES), help=f"Comma-separated list of baseline tokenizers to compare with. Default is {','.join(_BASELINES)}.")
     parser.add_argument('--vocab-sizes', type=str, default='50000,70000,100000,200000', help='Comma-separated list of vocabulary sizes to train tokenizers with.')
     parser.add_argument('--pat-strs', type=str, default=None, help='Comma-separated list of pattern string names to use for tokenizer training. If not specified, defaults to using the GPT-2 pattern string.')

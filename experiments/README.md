@@ -57,10 +57,25 @@ check before claiming held-out performance.
 
 ### Python BPE reference on local Parquet
 
-For a small offline check, use a file or directory of Parquet shards with a
+To opt in to Python BPE, run a small sweep first. Hugging Face remains the
+default. Baselines and evaluation still require downloads or a populated cache.
+
+```bash
+uv run --locked --extra cpu python -m experiments.tokenizer_scaling \
+  --trainer bpe --corpus-dir ./shards --num-procs 2 --vocab-sizes 321,385 \
+  --corpus-sizes-gb 0.001,0.01 --result-dir ./parquet-results
+```
+
+The runner trains one configuration at a time and saves each result immediately.
+`--num-procs` controls counting workers within that fit. Resume reads the saved
+trainer. Keep input files unchanged during the sweep and on resume.
+
+Use a file or directory of Parquet shards with a
 non-null string column named `text`. Keep shard names and row order stable.
 The reader includes the entire row reaching each UTF-8 byte budget and raises
 if the input runs out. Append new shards after existing names in lexical order.
+
+For an offline check without evaluation, use the package directly.
 
 ```python
 from pathlib import Path
