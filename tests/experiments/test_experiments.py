@@ -141,24 +141,32 @@ def test_experiment_resume_forwards_saved_corpus_and_process_cap(tmp_path, monke
         sys.modules.pop(module_name, None)
 
 
-def test_parquet_scaling_runner_and_resume(tmp_path, monkeypatch):
+@pytest.mark.parametrize("trainer", ["bpe", "rbpe"])
+def test_parquet_scaling_runner_and_resume(tmp_path, monkeypatch, trainer):
+    import json
     import pickle
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     scaling = importlib.import_module(SCALING_MODULE)
-    assert scaling.build_parser().parse_args([]).trainer == "huggingface"
+    if trainer == "rbpe":
+        pytest.importorskip("gpt_lab_rust_bpe")
+    defaults = scaling.build_parser().parse_args([])
+    assert (defaults.trainer, defaults.cache_mib) == ("huggingface", 256)
     path = tmp_path / "input.parquet"
     pq.write_table(pa.table({"text": ["aaaa", "éé"]}), path)
     output = tmp_path / "results"
     monkeypatch.setattr(scaling.Tokenizer, "from_pretrained", Mock(return_value=SimpleNamespace(n_vocab=123)))
     monkeypatch.setattr(scaling, "eval_tokenizer", Mock(return_value={}))
     scaling.main([
-        "--trainer", "bpe", "--corpus-dir", str(path), "--baselines", "gpt2",
+        "--trainer", trainer, "--corpus-dir", str(path), "--baselines", "gpt2",
         "--result-dir", str(output), "--vocab-sizes", "258,259",
         "--corpus-sizes-gb", f"{4 / 2**30},{8 / 2**30}",
+        *(["--cache-mib", "4"] if trainer == "rbpe" else []),
     ])
-    runs = [pickle.loads(p.read_bytes()) for p in output.glob("*-bpe-*.pkl")]
+    if trainer == "rbpe":
+        assert json.loads((output / "meta.json").read_text())["cache_mib"] == 4
+    runs = [pickle.loads(p.read_bytes()) for p in output.glob(f"*-{trainer}-*.pkl")]
     assert all(run["metrics_version"] == 2 for run in runs)
     assert sorted((run["nb_bytes_trained"], run["vocab_size"]) for run in runs) == [
         (4, 258), (4, 259), (8, 258), (8, 259)

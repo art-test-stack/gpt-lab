@@ -69,6 +69,72 @@ Ties favor the lowest pair of token IDs, which can differ from Hugging Face.
 Start with small vocabularies. A 50k vocabulary with one special token requires
 49,743 scans, so large sweeps need further performance work.
 
+## Rust BPE on local Parquet
+
+Build the optional PyO3 package with Rust 1.91 and Python 3.12. This example
+excludes the unrelated default dataloader build. Use the same input layout
+as the Python BPE runner above.
+
+```bash
+uv run --locked --extra cpu --extra rust-bpe --no-group rust-dataloader \
+  python -m experiments.20261220-tokenizer-scaling.tokenizer_scaling \
+  --trainer rbpe --corpus-dir ./shards --num-procs 1 --cache-mib 256 \
+  --vocab-sizes 50000 --corpus-sizes-gb 0.25 --result-dir ./rust-results
+```
+
+The Python counting workers produce sorted, weighted pretokens once per fit.
+Rust groups these into logical shards of up to 32 KiB of original word bytes,
+keeping a longer word intact. One temporary redb database holds the token
+sequences, pair-to-word index, weighted counts and frequency ranking. The
+single writer visits only shards and words containing the winning pair.
+It finishes that pair across transaction boundaries before choosing another.
+Ties favor the lowest pair of token IDs. Counts include overlapping occurrences,
+while replacements proceed left to right without overlap.
+
+`--cache-mib` sets the shared database page cache (default 256 MiB).
+Process memory also includes Python, Arrow, counting workers, transaction
+buffers, the vocabulary and the largest individual records. Use a fast local
+volume for `TMPDIR`. Resume restores the saved budget and skips completed
+fits. Interrupted fits rebuild the temporary index.
+
+### Gigatoken comparison
+
+Run each command in a fresh process on the same local text-only Parquet file.
+Gigatoken is an optional benchmark dependency.
+
+```bash
+RAYON_NUM_THREADS=1 uv run --locked --extra cpu --no-group rust-dataloader \
+  --with gigatoken==0.11.0 python -m experiments.20261220-tokenizer-scaling.benchmark_bpe gigatoken sample.parquet
+uv run --locked --extra cpu --extra rust-bpe --no-group rust-dataloader \
+  python -m experiments.20261220-tokenizer-scaling.benchmark_bpe rbpe sample.parquet
+```
+
+Pilot on an AMD EPYC 9V74 CPU, Linux, Python 3.12, one process, one counting
+worker or one Rayon thread. The sample was the first 256 MiB of decoded UTF-8
+text from FineWeb-Edu `sample/10BT/000_00000.parquet`, written as one
+Snappy Parquet file with 55,225 rows. Only the benchmark cut the last document
+at the byte boundary. Both trainers counted 623,245 distinct pretokens and
+trained 50,000 mergeable tokens (49,744 merges). The framework also adds its
+special token after training.
+
+| Trainer | Wall time | Process peak RSS |
+| --- | ---: | ---: |
+| Gigatoken 0.11.0, raw token IDs | 10.19 s | 323.6 MiB |
+| Rust BPE, 256 MiB redb cache | 163.22 s | 634.0 MiB |
+
+These are single observations on a shared host. Timing includes pretokenization
+and training. RSS includes each process's imports. The Rust BPE run used the
+package entry point with the Parquet prefix reader and a timer around counting.
+Counting took 60.36 s, leaving 102.86 s for indexing, updates and tokenizer
+construction. Gigatoken reads the file natively. With four Rayon threads
+Gigatoken took 7.73 s and peaked at 336.6 MiB.
+
+Gigatoken's `raw_token_ids` option matched Python's ordered merges on a
+four-way tie and 64 merges of multilingual text with code, whitespace and
+repeated characters. The Rust backend matched the Python ranks on the latter
+fixture. Full-vocabulary parity and the memory crossover at larger sizes
+have not been established. Gigatoken was faster and used less memory here.
+
 ## Plot a sweep
 
 From the repository root, point the standalone script at a trusted results
