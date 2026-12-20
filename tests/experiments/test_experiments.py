@@ -182,15 +182,41 @@ def test_scaling_refuses_legacy_resume(tmp_path):
 
 def test_scaling_metrics_use_corpus_totals(monkeypatch):
     scaling = importlib.import_module(SCALING_MODULE)
-    monkeypatch.setattr(scaling, "eval_sets", [{"metricname": "sample"}])
+    monkeypatch.setattr(scaling, "eval_sets", [{"metricname": "sample"}, {"metricname": "other"}])
     corpus = SimpleNamespace(iterator=lambda: iter(["éé", "a", " "]))
-    monkeypatch.setattr(scaling, "get_eval_corpus", lambda _: corpus)
+    other = SimpleNamespace(iterator=lambda: iter(["aa"]))
+    monkeypatch.setattr(scaling, "get_eval_corpus", lambda ds: {"sample": corpus, "other": other}[ds["metricname"]])
     tokenizer = SimpleNamespace(encode=lambda text, **kw: list(text.encode()), decode=lambda ids: bytes(ids).decode())
-    metrics = scaling.eval_tokenizer(tokenizer)["sample"]
+    results = scaling.eval_tokenizer(tokenizer)
+    assert results["other"]["nb_unique_tokens"] == 1
+    metrics = results["sample"]
     assert metrics["accuracy"] == 1
+    assert metrics["nb_unique_tokens"] == 3
     assert metrics["tokens_per_bytes"] == 1
     assert metrics["nb_char_by_token_avg"] == 3 / 5
     assert metrics["compression_ratio"] == 5 / 3
     assert metrics["renyi_entropy"] > 0
     assert 0 < metrics["entropy_efficiency"] < 1
     assert scaling.entropy_efficiency({1: 5}) == 0
+
+
+def test_scaling_unused_ratio_plot(tmp_path):
+    scaling = importlib.import_module(SCALING_MODULE)
+    plots = importlib.import_module("experiments.20261220-tokenizer-scaling.plot_scaling")
+    for name, unique, fields in [
+        ("base", 100, {"baseline": "gpt2", "pattern": "gpt2"}),
+        ("a", 750, {"pattern": "pat_str-gpt2", "nb_bytes_trained": 20}),
+        ("b", 500, {"pattern": "pat_str-gpt2", "nb_bytes_trained": 10}),
+    ]:
+        result = dict(metrics_version=2, vocab_size=1000, evaluation={"ds": {"nb_unique_tokens": unique}}, **fields)
+        scaling.store_single_result(result, tmp_path / f"{name}.pkl")
+
+    fig = plots.plot_dataset("ds", plots.load_results(tmp_path), "nb_bytes_trained", "unused_token_ratio", "Unused Token Ratio")
+    try:
+        ax = fig.axes[0]
+        assert ax.get_xscale() == "log"
+        assert list(ax.lines[0].get_xdata()) == [10, 20]
+        assert list(ax.lines[0].get_ydata()) == [0.5, 0.25]
+        assert ax.collections[0].get_segments()[0][0, 1] == pytest.approx(0.9)
+    finally:
+        plots.plt.close(fig)

@@ -68,3 +68,24 @@ Each merge scans the distinct weighted pretokens and spills large pair maps.
 Ties favor the lowest pair of token IDs, which can differ from Hugging Face.
 Start with small vocabularies. A 50k vocabulary with one special token requires
 49,743 scans, so large sweeps need further performance work.
+
+## Plot a sweep
+
+From the repository root, point the standalone script at a trusted results
+directory. It reads pickle files, which can run code when loaded.
+
+```bash
+uv run --locked --extra cpu --group dev python -m experiments.20261220-tokenizer-scaling.plot_scaling \
+  --result-dir ./parquet-results
+```
+
+The script writes PDFs under `plots/` in that directory. It follows
+`scaling_tok_v3.ipynb` with a separate figure per dataset and metric,
+dashed baselines and markers for each split pattern. The corpus check
+compares requested bytes with actual training bytes across the sweep.
+
+Each evaluation records `nb_unique_tokens`, the number of distinct token IDs
+seen in that dataset. The unused fraction is
+`(vocab_size - nb_unique_tokens) / vocab_size`, including special tokens in
+the vocabulary. If any result for a dataset lacks that count, the script
+warns and skips its unused-fraction plot. Rerun those evaluations to include it.

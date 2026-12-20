@@ -355,6 +355,7 @@ def eval_tokenizer(tokenizer):
             "renyi_entropy": renyi_entropy(counts),
             "entropy_efficiency": entropy_efficiency(counts),
             "nb_tokens": tokens,
+            "nb_unique_tokens": len(counts),
             "nb_chars": chars,
             "nb_bytes": nbytes,
             "eval_time": elapsed,
