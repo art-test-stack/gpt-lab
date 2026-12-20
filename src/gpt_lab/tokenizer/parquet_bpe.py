@@ -44,15 +44,40 @@ def _best_pair(words, ranks):
         return min(read_counts(path), key=lambda row: (-row[1], row[0]))[0]
 
 
-def train_bpe(texts, pattern, vocab_size, workers):
+def _shards(words):
+    """Bound each shard by the original byte count, except for a single long word."""
+    batch = []
+    size = 0
+    for word, count in read_counts(words):
+        if batch and size + len(word) > 32768:
+            yield batch
+            batch = []
+            size = 0
+        batch.append((word, count))
+        size += len(word)
+    if batch:
+        yield batch
+
+
+def train_bpe(texts, pattern, vocab_size, workers, *, rust_cache_mib=None):
     if vocab_size < 256:
         raise ValueError("Byte BPE requires 256 tokens in addition to special tokens")
+    if rust_cache_mib is not None:
+        try:
+            import gpt_lab_rust_bpe
+        except ModuleNotFoundError as exc:
+            raise ImportError("Install the rust-bpe extra to use --trainer rbpe") from exc
     tokens = [bytes([i]) for i in range(256)]
     ranks = {word: i for i, word in enumerate(tokens)}
     with TemporaryDirectory(prefix="gpt-lab-bpe-") as scratch:
         words = count_pretokens(texts, pattern, workers, Path(scratch))
-        while len(tokens) < vocab_size:
-            left, right = _PAIR.unpack(_best_pair(words, ranks))
+        if rust_cache_mib is None:
+            merges = (_PAIR.unpack(_best_pair(words, ranks)) for _ in range(vocab_size - 256))
+        else:
+            merges = gpt_lab_rust_bpe.train_bpe(
+                _shards(words), Path(scratch) / "index.redb", vocab_size, rust_cache_mib * 1024**2
+            )
+        for left, right in merges:
             merged = tokens[left] + tokens[right]
             if merged in ranks:
                 raise ValueError("BPE merge produced a duplicate token")

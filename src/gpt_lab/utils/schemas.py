@@ -93,6 +93,7 @@ class TokenizerTrainerConfig(BaseModel):
     # Keep legacy fields for compatibility; they'll be synced into training_params
     max_bytes: int = -1
     bytes_per_doc: int = -1
+    cache_mib: int = Field(default=256, gt=0)  # Shared redb page cache for rbpe
     merges_per_pass: int = 512 # Only used for fbpe
     num_proc: int = -1
     source: Literal["tiktoken", "huggingface", "bpe", "fbpe", "rbpe", "dummy"] = "huggingface"

@@ -286,11 +286,12 @@ class Tokenizer(_BaseTokenizer):
             log_error("TokenizerConfig.trainer is not set. Please set the trainer explicitly in TokenizerConfig.", logger=logger, error_type=UserWarning)
         if tp_trainer.source == "huggingface":
             mergeable_ranks = train_huggingface_from_iterator(text_iterator, config)
-        elif tp_trainer.source == "bpe":
+        elif tp_trainer.source in ("bpe", "rbpe"):
             from gpt_lab.tokenizer.parquet_bpe import train_bpe
 
             mergeable_ranks = train_bpe(
-                text_iterator, config.pat_str, vocab_size_no_special, max(1, tp_trainer.num_proc)
+                text_iterator, config.pat_str, vocab_size_no_special, max(1, tp_trainer.num_proc),
+                rust_cache_mib=tp_trainer.cache_mib if tp_trainer.source == "rbpe" else None,
             )
         else:
             raise NotImplementedError(f"Tokenizer trainer {tp_trainer.source!r} is not supported.")

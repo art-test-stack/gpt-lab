@@ -1,3 +1,5 @@
+import pytest
+
 from gpt_lab.tokenizer import Tokenizer, TokenizerConfig
 from gpt_lab.tokenizer import counts, parquet_bpe
 from gpt_lab.utils.schemas import TokenizerTrainerConfig
@@ -41,7 +43,6 @@ def test_parallel_external_merge(tmp_path, monkeypatch):
 def test_nested_parquet_prefixes(tmp_path):
     import pyarrow as pa
     import pyarrow.parquet as pq
-    import pytest
     from gpt_lab.tokenizer.corpus import parquet_prefix
 
     docs = ["é", "a\nb", "last"]
@@ -58,3 +59,26 @@ def test_nested_parquet_prefixes(tmp_path):
         assert list(parquet_prefix(path, 9)) == docs
         with pytest.raises(ValueError, match="only 9 available"):
             list(parquet_prefix(path, 10))
+
+
+def test_rust_matches_python_merge_order():
+    pytest.importorskip("gpt_lab_rust_bpe")
+    docs = ["banana bandana apple", "aaa aaaaa ab abab", "Hello  world!", "\n\n",
+            "café 日本語 🙂", "I'd test this 12345.", "def foo(x): return x + 1",
+            "مرحبا hello", "antidisestablishmentarianism"] * 3
+    expected = train(docs, "bpe", 64)
+    actual = train(docs, "rbpe", 64)
+    assert actual.mergeable_ranks == expected.mergeable_ranks
+
+
+def test_rust_finishes_winning_pair_across_shards_and_commits(tmp_path):
+    native = pytest.importorskip("gpt_lab_rust_bpe")
+    # After the first shard, the runner-up outweighs the remaining aa
+    # postings. Finish aa before choosing again. Counts exceed 32 bits.
+    weight = 2**32
+    shards = [
+        [(b"aa" + i.to_bytes(2, "big"), weight) for i in range(8192)],
+        [(b"aaa", 1024 * weight), (b"bb", 2049 * weight)],
+    ]
+    merges = native.train_bpe(shards, tmp_path / "index.redb", 259, 2**20)
+    assert merges == [(97, 97), (98, 98), (256, 97)]
