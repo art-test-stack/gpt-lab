@@ -82,3 +82,40 @@ def test_rust_finishes_winning_pair_across_shards_and_commits(tmp_path):
     ]
     merges = native.train_bpe(shards, tmp_path / "index.redb", 259, 2**20)
     assert merges == [(97, 97), (98, 98), (256, 97)]
+
+
+@pytest.mark.parametrize("pattern", ["gpt2", "gpt4", "punct", "nanochat", "cl100k_base", "o200k_base"])
+def test_gigatoken_matches_nested_python_prefix(tmp_path, pattern):
+    pytest.importorskip("gigatoken")
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from gpt_lab.tokenizer.corpus import parquet_prefix
+
+    first = "We're 123456789!\n café 中文 abcdefghijklmnopqrstuvwxyz"
+    second = "éé " + "zzzzzz " * 20
+    pq.write_table(pa.table({"text": [second, "xxxxxxxx " * 100]}), tmp_path / "b.parquet")
+    pq.write_table(pa.table({"text": [first]}), tmp_path / "a.parquet")
+    for budget in (len(first.encode()), len(first.encode()) + 1):
+        config = TokenizerConfig(
+            pat_str=pattern, vocab_size=273,
+            trainer=TokenizerTrainerConfig(
+                source="gigatoken", dircorpus=tmp_path, max_bytes=budget, to_save=False,
+            ),
+        )
+        expected = parquet_bpe.train_bpe(
+            parquet_prefix(tmp_path, budget), config.pat_str, 272, 1,
+        )
+        actual = Tokenizer.train_from_parquet(config)
+        assert actual.mergeable_ranks == expected
+        assert actual.decode(actual.encode(first + second)) == first + second
+
+
+def test_gigatoken_rejects_unattainable_vocabulary(tmp_path):
+    pytest.importorskip("gigatoken")
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "short.parquet"
+    pq.write_table(pa.table({"text": ["abc", "bc"]}), path)
+    with pytest.raises(ValueError, match="learned 258 of 259"):
+        parquet_bpe.train_gigatoken(path, r"\w+", 259, max_bytes=3)

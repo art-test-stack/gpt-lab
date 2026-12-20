@@ -446,13 +446,18 @@ def write_corpus_sample(
     return total_bytes, total_chars, total_docs, stat_by_source
 
 
+def parquet_paths(path: Path) -> list[Path]:
+    paths = [path] if path.is_file() else sorted(path.glob("*.parquet"))
+    if not paths:
+        raise FileNotFoundError(f"No Parquet inputs at {path}")
+    return paths
+
+
 def parquet_prefix(path: Path, max_bytes: int) -> Iterable[str]:
     """Read whole documents through the first row reaching the UTF-8 byte budget."""
     import pyarrow.parquet as pq
 
-    paths = [path] if path.is_file() else sorted(path.glob("*.parquet"))
-    if not paths:
-        raise FileNotFoundError(f"No Parquet inputs at {path}")
+    paths = parquet_paths(path)
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
     consumed = 0

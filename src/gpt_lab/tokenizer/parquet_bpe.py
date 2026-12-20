@@ -1,4 +1,4 @@
-"""Exact byte BPE over weighted pretokens, without an in-memory position index."""
+"""Byte BPE trainers for Parquet scaling experiments."""
 
 from collections import Counter
 from itertools import chain, pairwise
@@ -83,4 +83,38 @@ def train_bpe(texts, pattern, vocab_size, workers, *, rust_cache_mib=None):
                 raise ValueError("BPE merge produced a duplicate token")
             ranks[merged] = len(tokens)
             tokens.append(merged)
+    return ranks
+
+
+def require_gigatoken():
+    import inspect
+
+    try:
+        import gigatoken
+    except ModuleNotFoundError as exc:
+        raise ImportError("Install --extra gigatoken to train on Parquet with Gigatoken") from exc
+    if "max_bytes" not in inspect.signature(gigatoken.train_bpe).parameters:
+        raise ImportError("Use --extra gigatoken for the pinned fork with max_bytes support")
+    return gigatoken
+
+
+def train_gigatoken(path: Path, pattern: str, vocab_size: int, max_bytes: int):
+    from .corpus import parquet_paths
+
+    if vocab_size < 256:
+        raise ValueError("Byte BPE requires 256 tokens in addition to special tokens")
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    gigatoken = require_gigatoken()
+    vocab, _ = gigatoken.train_bpe(
+        gigatoken.ParquetFileSource(parquet_paths(path)),
+        vocab_size,
+        [],
+        tie_breaking="raw_token_ids",
+        pat_str=pattern,
+        max_bytes=max_bytes,
+    )
+    ranks = {word: rank for rank, word in vocab.items()}
+    if len(ranks) != vocab_size:
+        raise ValueError(f"Gigatoken learned {len(ranks)} of {vocab_size} requested byte tokens")
     return ranks

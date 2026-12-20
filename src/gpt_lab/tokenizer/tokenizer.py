@@ -295,6 +295,28 @@ class Tokenizer(_BaseTokenizer):
             )
         else:
             raise NotImplementedError(f"Tokenizer trainer {tp_trainer.source!r} is not supported.")
+        return cls._from_trained_ranks(mergeable_ranks, special_tokens, config)
+
+    @classmethod
+    def train_from_parquet(cls, config: TokenizerConfig):
+        """Train Gigatoken directly on the configured whole-document prefix."""
+        from gpt_lab.tokenizer.parquet_bpe import train_gigatoken
+
+        trainer = config.trainer
+        if trainer is None or trainer.source != "gigatoken" or not trainer.dircorpus:
+            raise ValueError("Expected a gigatoken trainer with a Parquet dircorpus")
+        special_tokens = config.special_tokens.list()
+        ranks = train_gigatoken(
+            Path(trainer.dircorpus),
+            config.pat_str,
+            config.vocab_size - len(special_tokens),
+            trainer.max_bytes,
+        )
+        return cls._from_trained_ranks(ranks, special_tokens, config)
+
+    @classmethod
+    def _from_trained_ranks(cls, mergeable_ranks, special_tokens, config):
+        tp_trainer = config.trainer
         tokenizer = cls(
             mergeable_ranks=mergeable_ranks,
             special_tokens=special_tokens,
